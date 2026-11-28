@@ -17,6 +17,7 @@
 /framework-skills/
 /.cache/
 /node_modules/.vitest-cache/
+/.vitest/
 /coverage/
 /tests/
 /src/
