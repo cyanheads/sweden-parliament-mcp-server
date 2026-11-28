@@ -2,7 +2,7 @@
 
 **Server:** sweden-parliament-mcp-server
 **Version:** 0.2.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -60,7 +60,7 @@ Use `formatExact`, `successEnrichment`, `successEnrichmentTrailer`, and `toolCal
 
 The caller's limit is the only page bound; the server applies no byte budget, and an oversized row returns whole. `limit`, `pageSize`, `sectionLimit`, `pointLimit`, `assignmentLimit`, and `textCount` clamp at their documented maximums with a notice; all but `pageSize` and `textCount` also echo the request (`requestedLimit` and its `requested*` siblings). A remote document page returns each of its records once (`pageSize` up to 200 hits; member-profile, web-page and empty-ID calendar rows skipped, single-occurrence calendar rows listed under their event's record ID, and calendar repeats merged, each with a counting notice) and `nextCall` advances `page` up to row 10,000, the last row the source serves (`SEARCH_ROW_WINDOW` in `documents.ts`); the `offset`/`revision` inputs still resolve within a page. Local row pages slice at the applied limit; text pages use `pageText`/`pageTexts` from `pagination.ts` (Unicode code points, 8,000 by default, explicit lengths honored). Every continuation `args` is an open object built by `toolCallSchema(toolName)` so `tools/list` does not restate the input schema; its values stay complete normalized arguments that parse against the named tool's input schema (`tests/tools/schema-weight.test.ts` guards this and the schema weight). Preserve complete next-call arguments and revisions. A `revision_changed` failure means restart without the prior revision.
 
-Input formats (`session`, dates, `memberId`, `documentId`, `speechId`, `report`, `relatedDocumentId`) advertise flag-free `pattern`s that admit raw untrimmed values (`formatString` in `normalize.ts`); a malformed value fails at the schema with the field named, while value checks keep `invalid_filter`. Output document IDs use one spelling (`normalizeDocumentId`, uppercase); report designations return as published (`FöU1`).
+Input formats (`session`, dates, `memberId`, `documentId`, `speechId`, `report`, `relatedDocumentId`) advertise flag-free `pattern`s that admit raw untrimmed values (`formatString` in `normalize.ts`); a malformed value fails at the schema with the field named, while value checks keep `invalid_filter`. Output document IDs use one spelling (`normalizeDocumentId`, uppercase); source rows also carry `-`/`_` suffixed record IDs, read through `canonicalRecordId` and output uppercase, and search and `riksdag_get_document` references name them in a notice because the input pattern does not accept them. Report designations return as published (`FöU1`).
 
 ### Server identity and lifecycle
 
@@ -70,10 +70,12 @@ HTTP defaults to `sessionMode: 'stateless'`; stdio is also supported. `setup()` 
 
 ### Source constraints
 
-- Speech search requires `session`; `headingContains` searches headings and subheadings only. `relatedDocumentId` matches speeches that link a document, locally after the session load (`anforandelista` ignores `rel_dok_id`); the source links a debate's document only on the segment where it starts, so a resumed debate's later segments can lack the link. Get mode retrieves published body text by retrieval `speechId`. The source publishes some speeches twice under one `speechId`: identical copies collapse to the lowest `sourceSpeechId` with a notice, conflicting copies fail, and a detail the source doubles in XML decodes through the same rule. Hydrated search items keep their list-row metadata. `limit` clamps at 100.
+- Speech search requires `session`; `headingContains` searches headings and subheadings only. `relatedDocumentId` matches speeches that link a document, locally after the session load (`anforandelista` ignores `rel_dok_id`); the source links a debate's document only on the segment where it starts, so a resumed debate's later segments can lack the link. Get mode retrieves published body text by retrieval `speechId`. The source publishes some speeches twice under one `speechId`: identical copies collapse to the lowest `sourceSpeechId` with a notice, and a detail the source doubles in XML decodes through the same rule. Distinct speeches under one `speechId` are separate items ordered by `sourceSpeechId`, named in a notice; get mode selects one with `sourceSpeechId` and fails `ambiguous_speech_id` without it, and distinct copies lacking a unique `sourceSpeechId` fail. Hydrated search items keep their list-row metadata. `limit` clamps at 100.
+- Document search `ministry` passes the published organ through as `org` (no ministry code table exists; names change by government and document type); it is exclusive with `committee`, rows are identity-checked against it ignoring case, and an empty first page with it set carries a notice to copy the value from a returned row's `committee`.
+- Party filters accept the 19 reference codes, ten of them historical; every output surface returns the reference spelling (`fp` → `FP`), and an unlisted row code keeps its published spelling. Rows keep the code of their time: the FP→L and KDS→KD renames get a notice naming the other code (speeches, member-mode votes, register, where the register keeps each person's latest code), and document search sends FP as L and KDS as KD. List caps: `anforandelista` 20,000 rows, `voteringlista` 10,000, `personlista` 50,000; reaching one fails `candidate_limit_reached`.
 - Votes cover main votes only, from 2002/03 (earlier sessions return no vote rows). Party totals derive from complete point ballots, separated by source `avser`; incomplete groups retain unknown counts. Report `ballots: true` requires an explicit point and supplies independent `ballotPage` continuation. Acclamation requires explicit authoritative decision evidence. Member mode orders rows by source timestamp (`systemDate`), not vote date, and member rows carry no `date`; it accepts `report` and `point` as local filters. Report mode returns `chamberStatus` and `decisionDate` when published, and a notice for a report whose decision is only planned. An ASCII committee code (`fou`) resolves through folds derived from the bundled committee table, in `committee` filters and report prefixes alike; an unknown code's error names the caller's field.
 - Member discovery defaults to the service register; explicit `register: all` reaches earlier records at a higher cold-request cost under the same deadline/cache bounds. Source-reported hits and returned candidate counts remain separate. Service labels and assignment dates do not establish elected membership. `committee` returns the committee's current holders in either register, each with `committeeAssignments` current at the source time, and source hits count assignments; `familyNamePrefix` matches the source's sort name and rejects `%`, `_` and a comma. Keep leading zeros in IIDs; historical UUID identities use `sourceRecordId` with `detailAvailable: false`.
-- Markdown conversions run once per cached status response and are memoized beside it; the memo counts toward the 32 MiB cache bound and lives and dies with its entry.
+- Markdown conversions run once per cached status response and are memoized beside it; the memo counts toward the 32 MiB cache bound and lives and dies with its entry. A link keeps its URL only when it resolves to an http(s) URL without credentials; an empty or fragment `href` renders its text alone (`anchorTranslator` in `text.ts`).
 - SFS text is published consolidation, can include future-effective provisions, and is not a point-in-time legal version.
 - Preserve Swedish source wording and sparse fields. Attribute responses as `Source: The Swedish Parliament`; this service is independent and not endorsed by Sveriges riksdag.
 - Keep all upstream fetches on the fixed HTTPS origin. Attachments and source links are returned, not fetched.
@@ -95,7 +97,7 @@ HTTP defaults to `sessionMode: 'stateless'`; stdio is also supported. `setup()` 
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -127,7 +129,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -240,12 +242,12 @@ Keep framework skill files unchanged; record task outcomes in the task report.
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — env-var parity, bundle exclusions, plugin manifests, and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
-| `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`). Under `bun --bun`, `vitest.config.ts` selects the threads pool: Vitest 5.1.1's forks pool calls `child.channel.unref()`, which Bun's child process lacks. Node keeps the framework's forks pool |
+| `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run test:coverage` | Run tests with coverage |
 | `bun run start` | Run the built entry point (`dist/index.js`) |
 | `bun run start:stdio` | Production mode (stdio) |
@@ -308,7 +310,7 @@ Every release uses `git-wrapup`'s "Release PR mode", mode `straight-through`. `g
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getRiksdagService } from '@/services/riksdag/riksdag-service.js';
@@ -329,7 +331,10 @@ import { getRiksdagService } from '@/services/riksdag/riksdag-service.js';
 - [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
 - [ ] Seven read-only tools registered directly in `src/index.ts`; no resources or prompts of its own, one published skill (`skills/sweden-parliament-guide/`)
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
+- [ ] Any new root dev path has a root-anchored line in `.mcpbignore`; `bun run bundle` and `lint:packaging` pass
+- [ ] If the server publishes a skill in root `skills/`: `lint:packaging` passes, and `field-test` verified every gate and identifier claim in it against live tool behavior
 - [ ] `bun run devcheck` passes with zero warnings; `bun run test` passes

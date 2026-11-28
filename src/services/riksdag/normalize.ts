@@ -132,6 +132,129 @@ export function normalizeCode(
   );
 }
 
+/** Each bundled party code by its `exactKey`, the key `normalizeCode` matches a filter code by. */
+const PARTY_CODES: ReadonlyMap<string, string> = new Map(
+  REFERENCE_TABLES.parties.map((row) => [exactKey(row.code), row.code]),
+);
+
+/**
+ * A published party code in the bundled table's spelling (`fp` → `FP`, `kds` → `KDS`); a code
+ * outside the table keeps its published spelling, so an unlisted code never fails a call.
+ *
+ * Every check of a requested party against a row compares this canonical row code with the filter
+ * `normalizeCode` returned. That equality holds only while no non-canonical form of the filter can
+ * reach it: every party filter passes through `normalizeCode`, which returns table spellings only,
+ * and the speech, vote and register routes answer a code only with rows carrying it, in either
+ * case. A route answering one code with another code's rows would break it; `dokumentlista` does
+ * (Folkpartiet under L), so document search maps its filter ({@link documentSearchParty}) and its
+ * rows carry no party to compare.
+ */
+export function canonicalParty(value: string): string {
+  return PARTY_CODES.get(exactKey(value)) ?? value;
+}
+
+/** The Swedish name of a bundled party code. */
+function partyLabel(code: string): string {
+  const row = REFERENCE_TABLES.parties.find((entry) => entry.code === code);
+  if (!row) throw new Error(`Party ${code} is missing from the bundled reference table.`);
+  return row.labelSv;
+}
+
+/** A party code and its Swedish name, `FP (Folkpartiet liberalerna)`. */
+function partyName(code: string): string {
+  return `${code} (${partyLabel(code)})`;
+}
+
+/** The sources a party filter reaches, as rename notices name them. */
+type PartyRoute = 'speeches' | 'votes' | 'register';
+
+/**
+ * A rename the sources keep as two codes: rows carry `before` in sessions starting through
+ * `beforeThrough` and `after` in sessions starting from `afterFrom`, so 2015/16 carries both FP and
+ * L. `routes` are the sources holding rows under both codes: the member register keeps each
+ * member's latest code, FP on members who left before the rename and L on those who stayed, and KDS
+ * predates vote coverage and the register.
+ */
+interface PartyRename {
+  after: string;
+  afterFrom: number;
+  before: string;
+  beforeThrough: number;
+  routes: readonly PartyRoute[];
+}
+const PARTY_RENAMES: readonly PartyRename[] = [
+  {
+    before: 'FP',
+    after: 'L',
+    beforeThrough: 2015,
+    afterFrom: 2015,
+    routes: ['speeches', 'votes', 'register'],
+  },
+  { before: 'KDS', after: 'KD', beforeThrough: 1995, afterFrom: 1996, routes: ['speeches'] },
+];
+
+/** The `YYYY/YY` session starting in `year`. */
+function sessionStarting(year: number): string {
+  return `${year}/${String((year + 1) % 100).padStart(2, '0')}`;
+}
+
+/**
+ * A notice naming the other code of a renamed party when the filter misses rows published under
+ * it: the new code in a session that still carries the old one, the old code in a session that
+ * already carries the new one, either code in an all-register member search, and the old code in a
+ * service-register search, which holds no record under it. `party` is a `normalizeCode` result and
+ * `session` a `normalizeSession` result, which starts with its year.
+ */
+export function partyRenameNotice(
+  party: string,
+  scope:
+    | { route: 'speeches' | 'votes'; session: string }
+    | { route: 'register'; register: 'service' | 'all' },
+): string | undefined {
+  const rename = PARTY_RENAMES.find(
+    ({ before, after, routes }) =>
+      (party === before || party === after) && routes.includes(scope.route),
+  );
+  if (rename === undefined) return undefined;
+  const { before, after, beforeThrough, afterFrom } = rename;
+  if (scope.route === 'register') {
+    if (scope.register === 'service')
+      return party === before
+        ? `The service register holds no record under the former code ${partyName(before)}: ${partyLabel(before)}'s serving members carry the new code ${partyName(after)}; repeat the call with party ${after}.`
+        : undefined;
+    return party === after
+      ? `The register keeps one party code per member, the latest: ${partyLabel(after)}'s members who left before its rename carry the former code ${partyName(before)}; repeat the call with party ${before} for them.`
+      : `The register keeps one party code per member, the latest: ${partyLabel(before)}'s members who stayed through its rename carry the new code ${partyName(after)}; repeat the call with party ${after} for them.`;
+  }
+  const start = Number(scope.session.slice(0, 4));
+  const rows = scope.route === 'speeches' ? 'speeches' : 'main votes';
+  if (party === after && start <= beforeThrough)
+    return `${partyLabel(after)}'s ${rows} from before its rename carry the former code ${partyName(before)}, in sessions through ${sessionStarting(beforeThrough)}; repeat the call with party ${before} for them.`;
+  if (party === before && start >= afterFrom)
+    return `${partyLabel(before)}'s ${rows} from after its rename carry the new code ${partyName(after)}, from ${sessionStarting(afterFrom)} on; repeat the call with party ${after} for them.`;
+  return undefined;
+}
+
+/**
+ * Party codes `dokumentlista` files under another code: Folkpartiet under L and KDS under KD, while
+ * NYD and VPK keep their own. Per code, never "historical to successor".
+ */
+const DOCUMENT_SEARCH_PARTIES: ReadonlyMap<string, string> = new Map([
+  ['FP', 'L'],
+  ['KDS', 'KD'],
+]);
+
+/** The code document search sends for a `normalizeCode` party filter, with a notice when it differs. */
+export function documentSearchParty(code: string): { code: string; notice?: string } {
+  const sent = DOCUMENT_SEARCH_PARTIES.get(code);
+  return sent === undefined
+    ? { code }
+    : {
+        code: sent,
+        notice: `Document search files the documents of party ${partyName(code)} under its successor ${partyName(sent)}, so the search sent party ${sent}; ${sent} also covers the party's documents from after the rename.`,
+      };
+}
+
 /** Normalize published sessions, permitting well-formed sessions newer than the snapshot. */
 export function normalizeSession(value: string): string {
   const session = value.trim();
@@ -146,11 +269,14 @@ export function normalizeSession(value: string): string {
   return `${startYear}/${String((start + 1) % 100).padStart(2, '0')}`;
 }
 
+/** An ordinary document ID: a letter, then three or more letters or digits, Swedish letters included. */
+const ORDINARY_DOCUMENT_ID = /^[a-zåäö][a-zåäö0-9]{3,}$/iu;
+
 /**
  * The canonical spelling of an ordinary document ID, a vote-record ID (session code, series 19,
  * four digits and a positive number: `H6190118-1`) or an unambiguous SFS alias (`sfs-YYYY-N`,
  * `SFS YYYY:N`, `YYYY:N`), including the source's N-prefixed SFS numbers (`sfs-N2026-7`,
- * `SFS N2026:7`, `N2026:7`); undefined for any other value.
+ * `SFS N2026:7`, `N2026:7`); undefined for any other value. This is the caller-input grammar.
  */
 export function canonicalDocumentId(value: string): string | undefined {
   const id = value.trim().normalize('NFC');
@@ -161,7 +287,27 @@ export function canonicalDocumentId(value: string): string | undefined {
     const [, series, year, number] = sfs;
     return `sfs-${series ? 'N' : ''}${year}-${number}`;
   }
-  return /^[a-zåäö][a-zåäö0-9]{3,}$/iu.test(id) || /^[a-z][a-z0-9]19\d{4}-[1-9]\d*$/i.test(id)
+  return ORDINARY_DOCUMENT_ID.test(id) || /^[a-z][a-z0-9]19\d{4}-[1-9]\d*$/i.test(id)
+    ? id.toUpperCase()
+    : undefined;
+}
+
+/**
+ * The canonical spelling of a document ID as source records carry it: every
+ * {@link canonicalDocumentId} form, or an ordinary document ID followed by one `-` or `_` and ASCII
+ * letters or digits (`H3C120160205ur-fs`, `H4A4170517-1`, `GU0L39_5OOQ`), uppercased; undefined for
+ * any other value. The suffixed forms are wider than the caller-input grammar, which
+ * `normalizeDocumentId` and the advertised input pattern keep.
+ */
+export function canonicalRecordId(value: string): string | undefined {
+  const canonical = canonicalDocumentId(value);
+  if (canonical !== undefined) return canonical;
+  const id = value.trim().normalize('NFC');
+  const separator = id.search(/[-_]/);
+  return separator !== -1 &&
+    ORDINARY_DOCUMENT_ID.test(id.slice(0, separator)) &&
+    // Spelled-out ASCII ranges: an `iu` class would also admit LONG S, which case-folds to s.
+    /^[A-Za-z0-9]+$/.test(id.slice(separator + 1))
     ? id.toUpperCase()
     : undefined;
 }

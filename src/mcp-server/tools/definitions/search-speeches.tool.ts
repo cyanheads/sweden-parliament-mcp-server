@@ -11,6 +11,7 @@ import {
   normalizeSpeechId,
   normalizeTokens,
   optionalString,
+  partyRenameNotice,
 } from '../../../services/riksdag/normalize.js';
 import {
   effectiveQuery,
@@ -30,6 +31,7 @@ import {
   loadSpeechCandidates,
   loadSpeechDetail,
   type Speech,
+  type SpeechDetail,
   speechSchema,
 } from '../../../services/riksdag/speeches.js';
 import { assertRevision, codePointLength, revisionOf } from '../../../services/riksdag/text.js';
@@ -60,7 +62,9 @@ const argsSchema = z.object({
   party: z
     .string()
     .optional()
-    .describe('Search only: official party code or exact reference label.'),
+    .describe(
+      'Search only: party code or exact reference label from riksdag_list_reference parties, historical codes such as FP included; a renamed party’s rows keep the code of their time.',
+    ),
   speechType: z
     .enum(['all', 'speech'])
     .optional()
@@ -84,6 +88,12 @@ const argsSchema = z.object({
     .optional()
     .describe(
       'Required in get mode: retrieval ID copied from a search item, never the source UUID.',
+    ),
+  sourceSpeechId: z
+    .string()
+    .optional()
+    .describe(
+      'Get only: sourceSpeechId copied from a search item, selecting one of several distinct speeches that share its speechId.',
     ),
   textOffset: z
     .number()
@@ -134,17 +144,40 @@ const itemSchema = speechSchema.extend(textFields).meta({
 });
 type Item = z.infer<typeof itemSchema>;
 
-function getCall(speechId: string, textOffset?: number, revision?: string, textLength?: number) {
+/** A get call; optional arguments appear only when set, after the retrieval ID. */
+function getCall(
+  speechId: string,
+  {
+    sourceSpeechId,
+    textOffset,
+    revision,
+    textLength,
+  }: {
+    revision?: string;
+    sourceSpeechId?: string | undefined;
+    textLength?: number | undefined;
+    textOffset?: number;
+  } = {},
+) {
   return {
     toolName: 'riksdag_search_speeches' as const,
     args: {
       mode: 'get' as const,
       speechId,
+      ...(sourceSpeechId === undefined ? {} : { sourceSpeechId }),
       ...(textOffset === undefined ? {} : { textOffset }),
       ...(revision === undefined ? {} : { revision }),
       ...(textLength === undefined ? {} : { textLength }),
     },
   };
+}
+
+/** A text page request; a set `sourceSpeechId` rides the page's continuation. */
+interface TextPage {
+  expectedRevision?: string | undefined;
+  length?: number | undefined;
+  offset: number;
+  sourceSpeechId?: string | undefined;
 }
 
 /**
@@ -154,10 +187,8 @@ function getCall(speechId: string, textOffset?: number, revision?: string, textL
  */
 async function detailPage(
   metadata: Speech,
-  loaded: Extract<Awaited<ReturnType<typeof loadSpeechDetail>>, { found: true }>,
-  offset: number,
-  length: number | undefined,
-  expectedRevision: string | undefined,
+  loaded: Extract<SpeechDetail, { found: true }>,
+  { offset, length, expectedRevision, sourceSpeechId }: TextPage,
   enrichment: SuccessEnrichment,
   budget: ToolBudget,
 ): Promise<Item> {
@@ -186,12 +217,12 @@ async function detailPage(
         textRevision: revision,
         ...(hasMore
           ? {
-              nextTextCall: getCall(
-                loaded.record.speechId,
-                offset + returnedLength,
+              nextTextCall: getCall(loaded.record.speechId, {
+                sourceSpeechId,
+                textOffset: offset + returnedLength,
                 revision,
-                length,
-              ),
+                textLength: length,
+              }),
             }
           : {}),
       };
@@ -220,32 +251,58 @@ function transient(error: unknown): error is McpError {
   );
 }
 
-/** A search row before hydration, with the get call that reads its text. */
-function deferredItem(row: Speech): Item {
-  return { ...row, textState: 'not_requested', nextTextCall: getCall(row.speechId) };
+/**
+ * A search row before hydration, with the get call that reads its text; `selected` adds the row's
+ * sourceSpeechId, which get mode needs once several speeches share the speechId.
+ */
+function deferredItem(row: Speech, selected: boolean): Item {
+  return {
+    ...row,
+    textState: 'not_requested',
+    nextTextCall: getCall(row.speechId, {
+      sourceSpeechId: selected ? row.sourceSpeechId : undefined,
+    }),
+  };
 }
 
 /**
  * Hydrates one search row with its first text page. The row keeps its own metadata; the detail
- * supplies only text fields. A transient detail failure becomes an explicit item state.
+ * supplies only text fields. A lone detail record serves a row whose speechId no other candidate
+ * shares; otherwise only the record carrying the row's sourceSpeechId does, so a row never shows a
+ * sibling speech's text. A transient detail failure becomes an explicit item state.
  */
 async function hydrated(
   service: RiksdagService,
   row: Speech,
+  shared: boolean,
   enrichment: SuccessEnrichment,
   budget: ToolBudget,
 ): Promise<Item> {
   budget.check();
   try {
-    const detail = await loadSpeechDetail(service, budget, row.speechId);
-    return detail.found
-      ? await detailPage(row, detail, 0, undefined, undefined, enrichment, budget)
-      : { ...deferredItem(row), textState: 'unavailable' };
+    const detail = await loadSpeechDetail(service, budget, row.speechId, (records) =>
+      records.length === 1 && !shared
+        ? records[0]
+        : records.find((record) => record.sourceSpeechId === row.sourceSpeechId),
+    );
+    if (!detail.found)
+      return {
+        ...deferredItem(row, shared || detail.sourceSpeechIds !== undefined),
+        textState: 'unavailable',
+      };
+    const selected = shared || detail.recordCount > 1;
+    return await detailPage(
+      row,
+      detail,
+      { offset: 0, sourceSpeechId: selected ? row.sourceSpeechId : undefined },
+      enrichment,
+      budget,
+    );
   } catch (error) {
     budget.check();
     if (!transient(error)) throw error;
     return {
-      ...deferredItem(row),
+      ...deferredItem(row, shared),
       textState: 'failed',
       textFailure: {
         code: error.code,
@@ -260,7 +317,7 @@ async function hydrated(
 export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
   title: 'Search and read parliamentary speeches',
   description:
-    'Search speeches within a required parliamentary session, optionally by member, party, reply exclusion, heading tokens or related document. Heading matching covers debate headings only, never body text. relatedDocumentId returns the speeches the source links to a report or interpellation (riksdag_get_document supplies that search as relatedSpeechesCall); a resumed debate’s later segments can lack the link. Search hydrates one text page by default; use get mode with an item speechId to read all remaining text, keeping the returned revision for continuation.',
+    'Search speeches within a required parliamentary session, optionally by member, party, reply exclusion, heading tokens or related document. Heading matching covers debate headings only, never body text. relatedDocumentId returns the speeches the source links to a report or interpellation (riksdag_get_document supplies that search as relatedSpeechesCall); a resumed debate’s later segments can lack the link. Search hydrates one text page by default; use get mode with an item speechId to read all remaining text, keeping the returned revision for continuation, and add the item sourceSpeechId when several distinct speeches share that speechId.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: argsSchema,
   output: z.object({
@@ -276,7 +333,9 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     candidateCount: z
       .number()
       .optional()
-      .describe('Validated upstream candidate count, each speechId once.'),
+      .describe(
+        'Validated upstream candidate count: each distinct source speech once, identical copies collapsed.',
+      ),
     totalCount: z
       .number()
       .optional()
@@ -307,6 +366,15 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       thrownBy: 'service',
     },
     {
+      reason: 'ambiguous_speech_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Get mode speechId names several distinct speeches and no sourceSpeechId selects one.',
+      recovery:
+        'Retry get mode with the same speechId and sourceSpeechId set to one of the values the error lists.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
       reason: 'revision_changed',
       code: JsonRpcErrorCode.Conflict,
       when: 'Revision no longer matches.',
@@ -326,7 +394,9 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       reason: 'upstream_schema_invalid',
       code: JsonRpcErrorCode.SerializationError,
       when: 'Payload violates the wire contract.',
-      recovery: 'Retry the same tool later; report repeated failures with the request identifier.',
+      recovery:
+        'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.',
+      retryable: false,
       thrownBy: 'service',
     },
     {
@@ -347,7 +417,7 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     {
       reason: 'candidate_limit_reached',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Complete-list safety limit reached.',
+      when: 'The speech list reached the source’s 20,000-row cap, so it may be cut short.',
       recovery:
         'Retry riksdag_search_speeches with memberId, party or speechType; if no narrower scope is available, this source cannot provide complete traversal for that selection.',
       thrownBy: 'service',
@@ -371,7 +441,9 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     const missing = optionalString(input[required]) ? [] : [required];
     const forbidden =
       mode === 'get' ? searchKeys : (['speechId', 'textOffset', 'textLength'] as const);
-    const conflicting = forbidden.filter((key) => input[key] !== undefined);
+    const sourceSpeechId = optionalString(input.sourceSpeechId);
+    const conflicting: string[] = forbidden.filter((key) => input[key] !== undefined);
+    if (mode === 'search' && sourceSpeechId !== undefined) conflicting.push('sourceSpeechId');
     if (missing.length || conflicting.length) invalidMode(mode, missing, conflicting);
     const service = getRiksdagService();
     if (mode === 'get') {
@@ -379,10 +451,18 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       const filters = {
         mode: 'get',
         speechId,
+        ...(sourceSpeechId === undefined ? {} : { sourceSpeechId }),
         textOffset: input.textOffset ?? 0,
         ...(input.textLength === undefined ? {} : { textLength: input.textLength }),
       };
-      const loaded = await loadSpeechDetail(service, budget, speechId);
+      const loaded = await loadSpeechDetail(
+        service,
+        budget,
+        speechId,
+        sourceSpeechId === undefined
+          ? undefined
+          : (records) => records.find((record) => record.sourceSpeechId === sourceSpeechId),
+      );
       const enrichment: SuccessEnrichment = {
         effectiveQuery: effectiveQuery(filters),
         source: 'Source: The Swedish Parliament',
@@ -397,15 +477,22 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
           found: false,
           speechId,
           guidance:
-            'Retry riksdag_search_speeches in search mode and copy speechId from a returned item.',
+            loaded.sourceSpeechIds === undefined
+              ? 'Retry riksdag_search_speeches in search mode and copy speechId from a returned item.'
+              : loaded.sourceSpeechIds.length
+                ? `No record of this speechId carries that sourceSpeechId; retry get mode with sourceSpeechId ${loaded.sourceSpeechIds.join(' or ')}.`
+                : 'No record of this speechId carries a sourceSpeechId; retry get mode without sourceSpeechId.',
         };
       }
       const item = await detailPage(
         loaded.record,
         loaded,
-        filters.textOffset,
-        input.textLength,
-        optionalString(input.revision),
+        {
+          offset: filters.textOffset,
+          length: input.textLength,
+          expectedRevision: optionalString(input.revision),
+          sourceSpeechId,
+        },
         enrichment,
         budget,
       );
@@ -449,9 +536,25 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     if ((input.limit ?? 5) > 100) enrichment.notices.push('Requested limit was clamped to 100.');
     if ((input.textCount ?? 1) > 5)
       enrichment.notices.push('Requested textCount was clamped to 5.');
+    const renamed =
+      filters.party &&
+      partyRenameNotice(filters.party, { route: 'speeches', session: filters.session });
+    if (renamed) enrichment.notices.push(renamed);
     if (loaded.collapsedCount > 0)
       enrichment.notices.push(
         `Collapsed ${loaded.collapsedCount} duplicate source ${loaded.collapsedCount === 1 ? 'row' : 'rows'}: the source publishes some speeches twice under one speechId, identical apart from the source UUID; each is counted and listed once, keeping the lowest sourceSpeechId.`,
+      );
+    if (loaded.unlinkedCount > 0)
+      enrichment.notices.push(
+        `Merged ${loaded.unlinkedCount} duplicate source ${loaded.unlinkedCount === 1 ? 'row that leaves' : 'rows that leave'} out the related document another copy of the same speech links; each speech is counted and listed once, keeping that relatedDocumentId.`,
+      );
+    const shared = loaded.sharedSpeechIds;
+    const sharedIds = [
+      ...new Set(rows.filter((row) => shared.has(row.speechId)).map((row) => row.speechId)),
+    ];
+    if (sharedIds.length)
+      enrichment.notices.push(
+        `${sharedIds.length} ${sharedIds.length === 1 ? 'speechId names' : 'speechIds each name'} several distinct source speeches: ${sharedIds.join(', ')}. Each speech is its own item, counted in candidateCount and totalCount and ordered by sourceSpeechId; get mode reads one with its speechId and sourceSpeechId.`,
       );
     if (!rows.length)
       enrichment.notices.push(
@@ -464,8 +567,8 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     for (const [index, row] of rows.slice(filters.offset, filters.offset + filters.limit).entries())
       items.push(
         index < filters.textCount
-          ? await hydrated(service, row, enrichment, budget)
-          : deferredItem(row),
+          ? await hydrated(service, row, shared.has(row.speechId), enrichment, budget)
+          : deferredItem(row, shared.has(row.speechId)),
       );
     const hasMore = filters.offset + items.length < rows.length;
     budget.check();

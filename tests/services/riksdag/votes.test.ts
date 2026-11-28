@@ -151,6 +151,33 @@ describe('main vote endpoints', () => {
       service.dispose();
     }
   });
+  /** The source cuts a larger vote list to 10,000 rows and reports 10,000, so the cap is saturation. */
+  it.each([
+    [10000, '10000', 'saturated'],
+    [9999, '10000', 'saturated'],
+    [9999, '9999', 'complete'],
+  ] as const)('reads %i member rows counted %s as %s', async (count, antal, outcome) => {
+    const rows = Array.from({ length: count }, (_, i) => ({
+      votering_id: `v${i}`,
+      intressent_id: '0001',
+      rm: '2024/25',
+    }));
+    const service = new RiksdagService({
+      fetch: async () => Response.json({ voteringlista: { '@antal': antal, votering: rows } }),
+    });
+    using budget = createToolBudget();
+    try {
+      const loading = loadMemberVotes(service, '2024/25', '0001', undefined, budget);
+      if (outcome === 'saturated')
+        await expect(loading).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'candidate_limit_reached' },
+        });
+      else await expect(loading).resolves.toMatchObject({ candidateCount: 9999 });
+    } finally {
+      service.dispose();
+    }
+  });
   it('preserves sparse ballot labels without inventing zero counts', async () => {
     const network = vi.fn<typeof fetch>().mockImplementation(async () =>
       Response.json({

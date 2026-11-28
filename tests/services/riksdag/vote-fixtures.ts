@@ -82,6 +82,43 @@ export function memberVoteRows(count = 4) {
   }));
 }
 
+/**
+ * A `voteringlista` row shaped like the 2002/03–2009/10 captures, which publish every party code in
+ * lowercase (`s`, `fp`, `kd`) with an empty `dok_id` and `systemdatum`. Names and IIDs are
+ * synthetic; `rm`, `beteckning` and `punkt` default to a 2009/10 report point.
+ */
+export function lowercaseEraVoteRow(
+  index: number,
+  parti: string,
+  { rm = '2009/10', beteckning = 'AU1', punkt = '2', intressent_id = '0001' } = {},
+) {
+  const votering_id = `E9002155-5C3F-49CC-B061-${String(index).padStart(12, '0')}`;
+  return {
+    hangar_id: String(2291518 + index),
+    rm,
+    beteckning,
+    punkt,
+    punkttyp: '',
+    votering_id,
+    intressent_id,
+    namn: `Syntetisk Ledamot ${index}`,
+    fornamn: 'Syntetisk',
+    efternamn: `Ledamot ${index}`,
+    valkrets: 'Blekinge län',
+    iort: '',
+    parti,
+    banknummer: '1',
+    kon: 'man',
+    fodd: '1950',
+    rost: index % 2 ? 'Nej' : 'Ja',
+    avser: 'sakfrågan',
+    votering: 'huvud',
+    votering_url_xml: `http://data.riksdagen.se/votering/${votering_id}`,
+    dok_id: '',
+    systemdatum: '',
+  };
+}
+
 /** One member-0001 vote row for report `beteckning`; `systemdatum` is omitted when absent. */
 export function timestampedMemberRow(
   votering_id: string,

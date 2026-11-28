@@ -1,7 +1,82 @@
 /** @fileoverview Offline reference pagination and declared tool inputs. @module tests/tools/list-reference.tool */
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { listReference } from '@/mcp-server/tools/definitions/list-reference.tool.js';
+
+/** The current organ catalog's party rows, in code-unit order. */
+const CURRENT_PARTY_ROWS = [
+  {
+    code: '-',
+    labelSv: 'Utan partibeteckning',
+    labelEn: 'Politically Independent',
+    explanation: '',
+  },
+  { code: 'C', labelSv: 'Centerpartiet', labelEn: 'The Centre Party', explanation: '' },
+  { code: 'KD', labelSv: 'Kristdemokraterna', labelEn: 'The Christian Democrats', explanation: '' },
+  { code: 'L', labelSv: 'Liberalerna', labelEn: 'The Liberal Party', explanation: '' },
+  {
+    code: 'M',
+    labelSv: 'Moderata samlingspartiet',
+    labelEn: 'The Moderate Party',
+    explanation: '',
+  },
+  { code: 'MP', labelSv: 'Miljöpartiet', labelEn: 'The Green Party', explanation: '' },
+  {
+    code: 'S',
+    labelSv: 'Socialdemokraterna',
+    labelEn: 'The Social Democratic Party',
+    explanation: '',
+  },
+  { code: 'SD', labelSv: 'Sverigedemokraterna', labelEn: 'The Sweden Democrats', explanation: '' },
+  { code: 'V', labelSv: 'Vänsterpartiet', labelEn: 'The Left Party', explanation: '' },
+];
+/** Historical codes source rows carry: Swedish name, and the successor code the explanation names. */
+const HISTORICAL_PARTY_ROWS = [
+  ['FP', 'Folkpartiet liberalerna', 'Successor: L (Liberalerna)'],
+  ['KDS', 'Kristdemokratiska samhällspartiet', 'Successor: KD (Kristdemokraterna)'],
+  ['NYD', 'Ny demokrati', 'No successor code.'],
+  ['VPK', 'Vänsterpartiet kommunisterna', 'Successor: V (Vänsterpartiet)'],
+  [
+    'K - VPK',
+    'Sveriges kommunistiska parti – Vänsterpartiet kommunisterna',
+    'Successor: VPK, then V',
+  ],
+  ['BF - C', 'Bondeförbundet – Centerpartiet', 'Successor: C (Centerpartiet)'],
+  ['H - M', 'Högerpartiet – Moderata samlingspartiet', 'Successor: M (Moderata samlingspartiet)'],
+  ['FI', 'Feministiskt initiativ', 'No successor code.'],
+  ['JL', 'Junilistan', 'No successor code.'],
+  ['PP', 'Piratpartiet', 'No successor code.'],
+] as const;
+
+describe('riksdag_list_reference parties', () => {
+  it('keeps the nine current catalog rows unchanged', async () => {
+    const page = await listReference.handler(
+      listReference.input.parse({ topic: 'parties', limit: 100 }),
+      createMockContext(),
+    );
+    expect(page.entries.filter((entry) => entry.labelEn !== undefined)).toEqual(CURRENT_PARTY_ROWS);
+  });
+  it('lists the ten historical codes beside them on one default page, on both surfaces', async () => {
+    const result = await runToolContract(listReference, { topic: 'parties' });
+    expect(result.isError).not.toBe(true);
+    const page = listReference.output.parse(result.structuredContent);
+    expect(page).toMatchObject({ totalCount: 19, returnedCount: 19, hasMore: false });
+    const historical = page.entries.filter((entry) => entry.labelEn === undefined);
+    expect(historical.map(({ code, labelSv }) => [code, labelSv]).sort()).toEqual(
+      HISTORICAL_PARTY_ROWS.map(([code, labelSv]) => [code, labelSv]).sort(),
+    );
+    for (const [code, , successor] of HISTORICAL_PARTY_ROWS) {
+      const explanation = historical.find((entry) => entry.code === code)?.explanation ?? '';
+      expect(explanation, code).toMatch(/^Historical code, absent from the current party catalog/);
+      expect(explanation, code).toContain(successor);
+      expect(explanation, code).toMatch(/speech|register|document search/i);
+    }
+    const first = result.content[0];
+    if (first?.type !== 'text') throw new Error('Expected the domain text block.');
+    const json = first.text.slice(first.text.indexOf('\n') + 1, first.text.indexOf('\n```\n'));
+    expect(JSON.parse(json)).toEqual(page);
+  });
+});
 
 describe('riksdag_list_reference', () => {
   it.each([

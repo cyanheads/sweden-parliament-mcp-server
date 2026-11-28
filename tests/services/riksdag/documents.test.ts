@@ -236,6 +236,85 @@ describe('document endpoint contracts', () => {
       }
     },
   );
+  it('accepts a row whose organ differs from the committee filter only in case', async () => {
+    const service = new RiksdagService({
+      fetch: async () =>
+        Response.json({
+          dokumentlista: {
+            '@traffar': '2',
+            dokument: [
+              { dok_id: 'HC01KU1', doktyp: 'bet', organ: 'ku' },
+              { dok_id: 'HC01KU2', doktyp: 'bet', organ: 'KU' },
+            ],
+          },
+        }),
+    });
+    using budget = createToolBudget();
+    try {
+      const page = await searchDocuments(
+        service,
+        { page: 1, pageSize: 10, documentType: 'bet', committee: 'KU' },
+        budget,
+      );
+      expect(page.items.map(({ committee }) => committee)).toEqual(['ku', 'KU']);
+    } finally {
+      service.dispose();
+    }
+  });
+  describe('ministry filter', () => {
+    /** Serves one list page of directive rows with the given organs and records each request. */
+    function directives(...organs: (string | undefined)[]) {
+      return vi.fn<typeof fetch>().mockImplementation(async () =>
+        Response.json({
+          dokumentlista: {
+            '@traffar': String(organs.length),
+            dokument: organs.map((organ, i) => ({
+              dok_id: `HD03${i + 1}`,
+              doktyp: 'dir',
+              rm: '2025/26',
+              ...(organ === undefined ? {} : { organ }),
+            })),
+          },
+        }),
+      );
+    }
+    async function search(network: typeof fetch, ministry: string) {
+      const service = new RiksdagService({ fetch: network });
+      using budget = createToolBudget();
+      try {
+        return await searchDocuments(
+          service,
+          { page: 1, pageSize: 10, documentType: 'dir', ministry },
+          budget,
+        );
+      } finally {
+        service.dispose();
+      }
+    }
+    it('sends the value unchanged as org and keeps rows whose organ differs only in case or is absent', async () => {
+      const network = directives('Fi-dep', 'fI-dep', undefined);
+      const page = await search(network, 'Fi-dep');
+      expect(network).toHaveBeenCalledTimes(1);
+      expect(new URL(String(network.mock.calls[0]?.[0])).searchParams.get('org')).toBe('Fi-dep');
+      expect(page.items.map(({ committee }) => committee)).toEqual(['Fi-dep', 'fI-dep', undefined]);
+    });
+    it('matches a non-ASCII organ ignoring case', async () => {
+      const network = directives('Klimat- och näringslivsdepartementet');
+      const page = await search(network, 'KLIMAT- OCH NÄRINGSLIVSDEPARTEMENTET');
+      expect(new URL(String(network.mock.calls[0]?.[0])).searchParams.get('org')).toBe(
+        'KLIMAT- OCH NÄRINGSLIVSDEPARTEMENTET',
+      );
+      expect(page.returnedCount).toBe(1);
+    });
+    it('fails a row published by another organ as an identity mismatch, past the first row', async () => {
+      await expect(
+        search(directives('Fi-dep', 'Fi-dep', 'Ju-dep'), 'Fi-dep'),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.SerializationError,
+        data: { reason: 'upstream_identity_mismatch' },
+      });
+    });
+  });
   it('finds an exact report on a later page despite broad nonmatching rows and hit counts', async () => {
     const network = vi.fn<typeof fetch>().mockImplementation(async (request) => {
       const url = new URL(String(request));
@@ -847,6 +926,169 @@ describe('document endpoint contracts', () => {
         documentId: 'HC01KU1',
       });
       expect(network).toHaveBeenCalledTimes(3);
+    } finally {
+      service.dispose();
+    }
+  });
+});
+
+/**
+ * Each source-ID site's wiring to the record grammar (tabled in normalize.test.ts): one case per side.
+ * Search rows and status records read `-`/`_` suffixed record IDs; report resolution keeps the
+ * caller grammar, since its row is read back through `loadDocumentStatus`.
+ */
+describe('suffixed record IDs at each source site', () => {
+  async function withService<T>(
+    network: typeof fetch,
+    run: (service: RiksdagService) => Promise<T>,
+  ) {
+    const service = new RiksdagService({ fetch: network });
+    try {
+      return await run(service);
+    } finally {
+      service.dispose();
+    }
+  }
+  /** One `kal-ur` hit as the source lists it: an `alla` row, then the same record's calendar row. */
+  const listed = (database: 'alla' | 'kalender', id: string, traff: number) => ({
+    database,
+    dok_id: id,
+    doktyp: 'kal-ur',
+    rm: '2015/16',
+    titel: 'Riksdagens öppna hus',
+    datum: '2016-02-05 10:00:00',
+    ...(database === 'alla'
+      ? { dokument_url_html: `//data.riksdagen.se/dokument/${id}.html` }
+      : {}),
+    traff: String(traff),
+  });
+  const searchPage = (dokument: unknown[]) =>
+    withService(
+      async () =>
+        Response.json({ dokumentlista: { '@traffar': String(dokument.length), dokument } }),
+      async (service) => {
+        using budget = createToolBudget();
+        return await searchDocuments(service, { page: 1, pageSize: 50 }, budget);
+      },
+    );
+
+  it('lists hyphen and underscore record IDs of search rows uppercased, with their links', async () => {
+    const result = await searchPage([
+      listed('alla', 'H3C120160205ur-fs', 1),
+      listed('kalender', 'H3C120160205ur-av', 2),
+      listed('alla', 'GU0L39_5OOQ', 3),
+      listed('kalender', 'H3C120160205ur-fs', 4),
+    ]);
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        documentId: 'H3C120160205UR-FS',
+        sourceUrl: 'https://data.riksdagen.se/dokument/H3C120160205ur-fs.html',
+        statusUrl: 'https://data.riksdagen.se/dokumentstatus/H3C120160205UR-FS.json',
+      }),
+      expect.objectContaining({
+        documentId: 'H3C120160205UR-AV',
+        sourceUrl: 'https://data.riksdagen.se/dokument/H3C120160205UR-AV',
+        statusUrl: 'https://data.riksdagen.se/dokumentstatus/H3C120160205UR-AV.json',
+      }),
+      expect.objectContaining({ documentId: 'GU0L39_5OOQ' }),
+    ]);
+    expect(result).toMatchObject({ returnedCount: 3, mergedRows: 1, occurrenceRows: 0 });
+  });
+  it("strips a calendar occurrence suffix before reading a suffixed event's record ID", async () => {
+    const result = await searchPage([
+      listed('alla', 'H3C120160205ur-fs', 1),
+      listed('kalender', 'H3C120160205ur-fs-u2', 2),
+    ]);
+    expect(result.items.map((item) => item.documentId)).toEqual(['H3C120160205UR-FS']);
+    expect(result).toMatchObject({ occurrenceRows: 1, mergedRows: 1 });
+  });
+  it.each(['H3C120160205ur-fs-u2', 'HC01-FöU1', 'GU0L39__5OOQ'])(
+    'still fails a whole page when a non-calendar row carries %j',
+    async (id) => {
+      await expect(
+        searchPage([listed('alla', 'HDA3UU1', 1), listed('alla', id, 2)]),
+      ).rejects.toMatchObject({
+        message: 'The source supplied a malformed parliamentary identifier.',
+        data: { reason: 'upstream_schema_invalid' },
+      });
+    },
+  );
+
+  const status =
+    (dokument: Record<string, unknown>, referens: string[] = []) =>
+    async () =>
+      Response.json({
+        dokumentstatus: {
+          dokument: { doktyp: 'kf-lista', rm: '2006/07', ...dokument },
+          dokreferens: {
+            referens: referens.map((ref_dok_id) => ({ referenstyp: 'kompletterar', ref_dok_id })),
+          },
+        },
+      });
+  const loadStatus = (network: typeof fetch, id: string) =>
+    withService(network, async (service) => {
+      using budget = createToolBudget();
+      return await loadDocumentStatus(service, id, budget);
+    });
+
+  it('reads suffixed IDs in status references and keeps ordinary ones', async () => {
+    const result = await loadStatus(
+      status({ dok_id: 'gu0l39' }, ['gu0l39_5ooq', 'H4A4170517-1', 'hc01ku1']),
+      'GU0L39',
+    );
+    if (!result.found) throw new Error('Expected a synthetic record.');
+    expect(result.record.metadata.documentId).toBe('GU0L39');
+    expect(result.record.references.map((row) => row.documentId)).toEqual([
+      'GU0L39_5OOQ',
+      'H4A4170517-1',
+      'HC01KU1',
+    ]);
+  });
+  it('still fails a status record whose reference ID is malformed', async () => {
+    await expect(
+      loadStatus(status({ dok_id: 'GU0L39' }, ['HC01-FöU1']), 'GU0L39'),
+    ).rejects.toMatchObject({ data: { reason: 'upstream_schema_invalid' } });
+  });
+  it('fails a status record serving a suffixed ID for an ordinary request as an identity mismatch', async () => {
+    await expect(loadStatus(status({ dok_id: 'GU0L39_5OOQ' }), 'GU0L39')).rejects.toMatchObject({
+      data: { reason: 'upstream_identity_mismatch' },
+    });
+  });
+  it('keeps report resolution on the caller grammar its status read takes', async () => {
+    await expect(
+      withService(
+        async () =>
+          Response.json({
+            dokumentlista: {
+              '@traffar': '1',
+              dokument: { dok_id: 'HC01KU1-2', doktyp: 'bet', rm: '2024/25', beteckning: 'KU1' },
+            },
+          }),
+        async (service) => {
+          using budget = createToolBudget();
+          return await resolveReport(service, '2024/25', 'KU1', budget);
+        },
+      ),
+    ).rejects.toMatchObject({
+      message: 'The source supplied a malformed parliamentary identifier.',
+      data: { reason: 'upstream_schema_invalid' },
+    });
+  });
+});
+
+describe('in-document anchors in converted status text', () => {
+  it('keeps footnote and table-of-contents link text without links to the portal home page', async () => {
+    const fixture = reportFixture(1);
+    fixture.dokumentstatus.dokument.html =
+      '<p><a href="#_Toc183087346">Utskottets förslag till riksdagsbeslut</a></p><p>Figur 2 Hushållens syn på egen ekonomi<a href="#_ftn1" name="_ftnref1">[1]</a></p><p><a href="/dokument/HC01KU2">Betänkande</a></p><div id="_ftn1"><p><a href=" #_ftnref1 " name="_ftn1">[1]</a> Källa.</p></div>';
+    const service = new RiksdagService({ fetch: async () => Response.json(fixture) });
+    using budget = createToolBudget();
+    try {
+      const result = await loadDocumentStatus(service, 'HC01KU1', budget);
+      if (!result.found) throw new Error('Expected a synthetic record.');
+      expect(result.record.text).toBe(
+        'Utskottets förslag till riksdagsbeslut\n\nFigur 2 Hushållens syn på egen ekonomi\\[1\\]\n\n[Betänkande](<https://data.riksdagen.se/dokument/HC01KU2>)\n\n\\[1\\] Källa.',
+      );
     } finally {
       service.dispose();
     }

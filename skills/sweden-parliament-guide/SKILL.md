@@ -4,7 +4,7 @@ description: Identifier chains and gates for the riksdag_* tools over Swedish Ri
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -15,13 +15,15 @@ Riksdagen's open data, keyless: parliamentary documents (motions, government bil
 
 | Identifier | Example | Comes from | Goes to |
 |:--|:--|:--|:--|
-| Document ID | `HC01UU6` report, `HC02192` motion, `HC0388` bill, `HC10116` interpellation, `HC0938` protocol | riksdag_search_documents rows; `references` rows of riksdag_get_document; main-vote rows; speech `protocolDocumentId` and `relatedDocumentId` | riksdag_get_document (any type); riksdag_get_votes report mode (committee reports only); riksdag_search_speeches `relatedDocumentId` (reports and interpellations) |
+| Document ID | `HC01UU6` report, `HC02192` motion, `HC0388` bill, `HC10116` interpellation, `HC0938` protocol | riksdag_search_documents rows; `references` rows of riksdag_get_document; main-vote rows; speech `protocolDocumentId` and `relatedDocumentId` | riksdag_get_document (any type); riksdag_get_votes report mode (committee reports only); riksdag_search_speeches `relatedDocumentId` (reports and interpellations). Some search and `references` IDs carry a `-` or `_` suffix (`H3C120160205UR-FS`, `GU0L39_5OOQ`); riksdag_get_document refuses those, so read the record from its `statusUrl`, which the search notice names |
+| Ministry (publishing organ) | `Justitiedepartementet` on 2025/26 bills, `Ju-dep` on directives, `JU` on 2006/07 bills | the `committee` field of a riksdag_search_documents `prop`, `dir` or `komm` row of the same type and period | riksdag_search_documents `ministry` (never with `committee`) |
 | Report designation | `UU6`: committee code plus number, read with its session | a report's `designation`; `references` rows; main-vote rows (a point-zero row carries a vote designation such as `0118-1`, which is not a report) | riksdag_get_votes `report`, the only report key member mode accepts |
 | Point | `5` | the report's `decisions` | riksdag_get_votes `point` |
 | SFS number | `2018:218` | the user (the `Lag (2025:256).` markers in statute text name amending acts, which are not documents here) | riksdag_get_document directly, no search needed |
 | Member IID | `0473783431010` | riksdag_search_members; `memberId` on speech rows, main-vote rows and document `stakeholders` | riksdag_get_member; the member filters of the speech, vote and document tools |
 | Speech ID | `HC0938-114`: protocol document ID plus speech number | riksdag_search_speeches rows | riksdag_search_speeches get mode |
-| `voteId`, `sourceSpeechId`, `sourceRecordId` | UUIDs | rows | no tool; provenance only |
+| `sourceSpeechId` | UUID | speech rows | riksdag_search_speeches get mode beside `speechId`; required when several distinct speeches share one `speechId` (a search notice names those IDs) |
+| `voteId`, `sourceRecordId` | UUIDs | rows | no tool; provenance only |
 
 ## Gates
 
@@ -35,6 +37,8 @@ Riksdagen's open data, keyless: parliamentary documents (motions, government bil
 - **Find a member by family name with `familyNamePrefix`.** The source matches the start of its sort name (`Family,Given`, so von Sydow sorts as Sydow) in either register, keeps accents (`Åkesson`, not `akesson`) and cannot take `%`, `_` or a comma. It narrows the request itself, so it also works with `register: all`; an `all` search by `nameContains` alone is a cold full-register request that took 47 s of the tool's 55 s deadline, so keep it for discovery that a prefix cannot reach. riksdag_get_member reads any numeric IID, whichever register or tool it came from, and speakers, voters and document signatories already carry theirs.
 - **A committee roster lists current holders only.** riksdag_search_members with `committee` returns who holds a seat now, each row with `committeeAssignments` (role and dates) current at the source time. The source counts assignments, so a notice reports any difference from the member count. For who took part in committee Z's decisions in a past session, search its reports (document type `bet`, the committee code, the session). A report's text, near the start after the committee's proposal, carries a line "Följande ledamöter har deltagit i beslutet: …" that lists names with party but no IDs. riksdag_get_member gives the member's side, one call per member, with the full assignment history: an assignment's `organ` is the committee code and its `role` is Ledamot, Suppleant, Ordförande and so on.
 - **Answer SFS change questions from the amendment trail.** The consolidated text ends each amended provision with its amending act ("Lag (2025:256).") and labels the consolidation ("t.o.m. SFS 2026:1589"). A provision in transition appears twice, flagged "/Upphör att gälla U:2027-01-01/" and "/Träder i kraft I:2027-01-01/", and those dates say which text applies when. Amending acts are not documents here (2025:256 and 2021:1174 are not found), and there is no earlier version to compare. For the reason behind a change, full-text search the base law's number (`2018:218`) among bills or reports in the sessions around the amending act's year, then follow the bill to its report, where the point's proposal reads "lag om ändring i lagen (2018:218)".
+
+- **Renamed parties keep two codes.** Rows carry the code of their time: Folkpartiet is `FP` until November 2015 in speeches (main votes through 2015/16) and `L` after (2015/16 holds both), and KDS became `KD` from 1996/97. A party-filtered speech or member-mode vote search across a rename carries a notice naming the other code; run both and add them. The register keeps each person's latest code. Document search files FP and KDS documents under `L` and `KD`, so those filters are sent as the successor.
 
 ## Workflows
 

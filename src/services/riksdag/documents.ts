@@ -2,6 +2,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
+  canonicalRecordId,
   normalizeDocumentId,
   normalizeMemberId,
   normalizeReport,
@@ -410,6 +411,8 @@ export type DocumentSearchFilters = {
   documentType?: string;
   session?: string;
   committee?: string;
+  /** A published organ, sent unchanged as `org` like `committee`, so the two never combine. */
+  ministry?: string;
   party?: string;
   dateFrom?: string;
   dateTo?: string;
@@ -422,8 +425,22 @@ export type DocumentSearchFilters = {
 type ListRoot = z.infer<typeof listSchema>['dokumentlista'];
 type StatusRoot = z.infer<typeof statusSchema>['dokumentstatus'];
 
-const sourceDocumentId = (value: string) => parseSourceIdentity(value, normalizeDocumentId);
+/**
+ * A record's document ID as search rows, status records and their references carry it
+ * ({@link canonicalRecordId}), which can be wider than what `riksdag_get_document` accepts.
+ */
+function recordDocumentId(value: string): string {
+  const id = canonicalRecordId(value);
+  if (id === undefined)
+    throw schemaInvalid('The source supplied a malformed parliamentary identifier.');
+  return id;
+}
+/** A committee report's document ID, read back through `loadDocumentStatus` in the caller grammar. */
+const reportDocumentId = (value: string) => parseSourceIdentity(value, normalizeDocumentId);
 const sourceSession = (value: string) => parseSourceIdentity(value, normalizeSession);
+/** The fixed-origin status JSON link of a canonical document ID. */
+export const documentStatusUrl = (documentId: string) =>
+  `https://data.riksdagen.se/dokumentstatus/${documentId}.json`;
 
 function identityFailure(): never {
   throw new McpError(
@@ -522,7 +539,7 @@ function searchRecords(hits: ListRow[][]): SearchRowCounts & { records: WireDocu
     }
     if (isOccurrenceRow(listed)) counts.occurrenceRows++;
     const row = asRecordRow(listed);
-    const id = sourceDocumentId(row.dok_id);
+    const id = recordDocumentId(row.dok_id);
     const kept = records.get(id);
     if (!kept) {
       records.set(id, row);
@@ -554,13 +571,14 @@ function validateSearch(
 ): SearchRowCounts & { records: WireDocument[] } {
   if (root['@sida'] !== undefined && root['@sida'] !== input.page) identityFailure();
   const hits = searchHits(root.dokument);
+  // The source matches `org` whole and ignoring case, as this comparison does.
+  const organ = (input.committee ?? input.ministry)?.toLowerCase();
   for (const row of documentRows(root.dokument).map(asRecordRow)) {
     const type = row.doktyp ?? row.typ;
     if (input.documentType && type && type.toLowerCase() !== input.documentType.toLowerCase())
       identityFailure();
     if (input.session && row.rm && sourceSession(row.rm) !== input.session) identityFailure();
-    if (input.committee && row.organ && row.organ.toLowerCase() !== input.committee.toLowerCase())
-      identityFailure();
+    if (organ && row.organ && row.organ.toLowerCase() !== organ) identityFailure();
     metadata(row);
   }
   if (root['@nasta_sida'])
@@ -583,7 +601,7 @@ function metadata(
   raw: z.infer<typeof wireDocument>,
   route: 'list' | 'status' = 'status',
 ): z.infer<typeof documentMetadataSchema> {
-  const id = sourceDocumentId(raw.dok_id);
+  const id = recordDocumentId(raw.dok_id);
   const documentType = raw.doktyp ?? raw.typ;
   const preferred = route === 'list' ? raw.undertitel : raw.subtitel;
   const fallback = route === 'list' ? raw.subtitel : raw.undertitel;
@@ -604,7 +622,7 @@ function metadata(
     sourceUrl: raw.dokument_url_html
       ? sourceUrl(raw.dokument_url_html)
       : `https://data.riksdagen.se/dokument/${id}`,
-    statusUrl: `https://data.riksdagen.se/dokumentstatus/${id}.json`,
+    statusUrl: documentStatusUrl(id),
     ...(raw.dokument_url_text ? { sourceTextUrl: sourceUrl(raw.dokument_url_text) } : {}),
     ...(documentType?.toLowerCase() === 'sfs'
       ? { versionKind: 'consolidated' as const, consolidationLabel: subtitle }
@@ -614,7 +632,7 @@ function metadata(
 /** Validates the complete status record before caching and again before normalization. */
 function validateStatus(root: StatusRoot, id: string): void {
   const raw = root.dokument;
-  if (sourceDocumentId(raw.dok_id) !== id) identityFailure();
+  if (recordDocumentId(raw.dok_id) !== id) identityFailure();
   const points = new Set<number>();
   for (const decision of root.dokutskottsforslag?.utskottsforslag ?? []) {
     if (decision.punkt < 1 || points.has(decision.punkt))
@@ -635,7 +653,7 @@ function validateStatus(root: StatusRoot, id: string): void {
     if (row.intressent_id) parseSourceIdentity(row.intressent_id, normalizeMemberId);
   for (const row of root.dokbilaga?.bilaga ?? []) if (row.fil_url) sourceUrl(row.fil_url);
   for (const row of root.dokreferens?.referens ?? [])
-    if (row.ref_dok_id) sourceDocumentId(row.ref_dok_id);
+    if (row.ref_dok_id) recordDocumentId(row.ref_dok_id);
 }
 
 /** The list route serves rows 1–10,000 of a search; a page ending past row 10,000 is an HTTP 400. */
@@ -698,7 +716,7 @@ export async function searchDocuments(
         sok: input.query,
         doktyp: input.documentType?.toLowerCase(),
         rm: input.session,
-        org: input.committee,
+        org: input.committee ?? input.ministry,
         parti: input.party,
         from: input.dateFrom,
         tom: input.dateTo,
@@ -874,7 +892,7 @@ export async function loadDocumentStatus(
     references: (root.dokreferens?.referens ?? []).map((x) => ({
       relationship: x.referenstyp,
       description: x.uppgift,
-      ...(x.ref_dok_id ? { documentId: sourceDocumentId(x.ref_dok_id) } : {}),
+      ...(x.ref_dok_id ? { documentId: recordDocumentId(x.ref_dok_id) } : {}),
       documentType: x.ref_dok_typ,
       session: x.ref_dok_rm,
       designation: x.ref_dok_bet,
@@ -939,7 +957,7 @@ export async function resolveReport(
         continue;
       if (
         candidates.some(
-          (candidate) => sourceDocumentId(candidate.dok_id) === sourceDocumentId(row.dok_id),
+          (candidate) => reportDocumentId(candidate.dok_id) === reportDocumentId(row.dok_id),
         )
       )
         throw schemaInvalid('Report resolution repeats a document identity.');
@@ -958,7 +976,7 @@ export async function resolveReport(
   }
   const row = candidates[0];
   if (!row) return { found: false, documentId: `${rm}:${bet}`, retrievedAt: loaded.retrievedAt };
-  const result = await loadDocumentStatus(service, sourceDocumentId(row.dok_id), budget);
+  const result = await loadDocumentStatus(service, reportDocumentId(row.dok_id), budget);
   if (
     result.found &&
     (result.record.metadata.session !== rm ||

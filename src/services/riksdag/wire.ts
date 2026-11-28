@@ -69,15 +69,20 @@ export function sourceUrl(value: string): string {
   return url.href;
 }
 
-/** Validates the raw rows of a complete candidate response against saturation and its returned-row count. */
+/**
+ * Validates the raw rows of a complete candidate response against saturation and its returned-row
+ * count. `rowCap` is the most rows the route returns for one list: a larger list arrives cut to
+ * exactly `rowCap` rows with a returned count of `rowCap`, so reaching it is saturation.
+ */
 export function assertCompleteCount(
   rows: readonly unknown[],
   returnedCount: number | undefined,
+  rowCap: number,
 ): void {
-  if (rows.length >= 50_000 || (returnedCount !== undefined && returnedCount >= 50_000)) {
+  if (rows.length >= rowCap || (returnedCount !== undefined && returnedCount >= rowCap)) {
     throw new McpError(
       JsonRpcErrorCode.ValidationError,
-      'The source candidate boundary was reached; a narrower selection is required for complete traversal.',
+      `The source returns at most ${rowCap.toLocaleString('en-US')} rows for one list, and this selection reached that cap; a narrower selection is required for complete traversal.`,
       { reason: 'candidate_limit_reached' },
     );
   }
@@ -91,9 +96,10 @@ export function assertCompleteCount(
 export function assertCompleteCandidates<T>(
   rows: T[],
   returnedCount: number | undefined,
+  rowCap: number,
   identity: (row: T) => string,
 ): void {
-  assertCompleteCount(rows, returnedCount);
+  assertCompleteCount(rows, returnedCount, rowCap);
   const identities = new Set<string>();
   for (const row of rows) {
     const key = identity(row);

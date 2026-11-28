@@ -555,6 +555,18 @@ describe('document public contract', () => {
       );
     },
   );
+  it('gives an empty first page without ministry exactly the generic empty-result notice', async () => {
+    initRiksdagService({
+      fetch: async () => Response.json({ dokumentlista: { '@traffar': '0' } }),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'prop',
+      committee: 'JuU',
+    });
+    expect(assertSuccess(result).notices).toEqual([
+      'No documents matched the applied filters. Use riksdag_list_reference with topic document_types or sessions, then retry riksdag_search_documents with fewer filters.',
+    ]);
+  });
   it('returns oversized rows of a remote page whole and continues on the next remote page', async () => {
     const title = 'å'.repeat(8000);
     initRiksdagService({
@@ -2015,6 +2027,383 @@ describe("the source's 10,000-row search window", () => {
       expect(out.items.map((row) => row.documentId)).toEqual(motionIds(first, last));
       expect(out).toMatchObject({ totalCount: total, hasMore: false });
       expect(out.nextCall).toBeUndefined();
+    },
+  );
+});
+
+describe('record IDs riksdag_get_document does not accept', () => {
+  const row = (id: string, traff: number) => ({
+    database: 'alla',
+    dok_id: id,
+    doktyp: 'kal-ur',
+    rm: '2015/16',
+    titel: 'Riksdagens öppna hus',
+    datum: '2016-02-05 10:00:00',
+    traff: String(traff),
+  });
+  const rows = [
+    row('HDA3UU1', 1),
+    row('H3C120160205ur-fs', 2),
+    row('GU0L39_5OOQ', 3),
+    row('h4a4170517-1', 4),
+  ];
+  const listedNotice = (ids: string[]) =>
+    ids.length === 1
+      ? `riksdag_get_document does not accept 1 listed record ID with a hyphen or underscore suffix: ${ids[0]}. Read that record from its statusUrl (status JSON) or sourceUrl.`
+      : `riksdag_get_document does not accept ${ids.length} listed record IDs with a hyphen or underscore suffix: ${ids.join(', ')}. Read those records from their statusUrl (status JSON) or sourceUrl.`;
+  const search = async (args: { offset?: number } = {}) => {
+    initRiksdagService({
+      fetch: async () => Response.json({ dokumentlista: { '@traffar': '4', dokument: rows } }),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, args);
+    const enrichment = assertSuccess(result);
+    const page = riksdagSearchDocuments.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    return { enrichment, page };
+  };
+
+  it('lists them and names each, in page order, on both surfaces', async () => {
+    const { enrichment, page } = await search();
+    expect(page.items.map(({ documentId, statusUrl }) => [documentId, statusUrl])).toEqual([
+      ['HDA3UU1', 'https://data.riksdagen.se/dokumentstatus/HDA3UU1.json'],
+      ['H3C120160205UR-FS', 'https://data.riksdagen.se/dokumentstatus/H3C120160205UR-FS.json'],
+      ['GU0L39_5OOQ', 'https://data.riksdagen.se/dokumentstatus/GU0L39_5OOQ.json'],
+      ['H4A4170517-1', 'https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json'],
+    ]);
+    expect(enrichment.notices).toEqual([
+      listedNotice(['H3C120160205UR-FS', 'GU0L39_5OOQ', 'H4A4170517-1']),
+    ]);
+  });
+  it('lists a suffixed event occurrence under its record ID without claiming riksdag_get_document reads it', async () => {
+    const occurrence = {
+      database: 'kalender',
+      dok_id: 'H3C120160205ur-fs-u2',
+      doktyp: 'kal-ur',
+      rm: '2015/16',
+      titel: 'Riksdagens öppna hus',
+      datum: '2016-02-06 10:00:00',
+      traff: '2',
+    };
+    initRiksdagService({
+      fetch: async () =>
+        Response.json({
+          dokumentlista: { '@traffar': '2', dokument: [row('HDA3UU1', 1), occurrence] },
+        }),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, {});
+    const enrichment = assertSuccess(result);
+    const page = riksdagSearchDocuments.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(page.items.map(({ documentId }) => documentId)).toEqual([
+      'HDA3UU1',
+      'H3C120160205UR-FS',
+    ]);
+    expect(enrichment.notices).toEqual([
+      "Listed 1 calendar row for single event occurrences (IDs ending in -u and a number) under their event's record ID; each record keeps the date of its first listed row.",
+      listedNotice(['H3C120160205UR-FS']),
+    ]);
+  });
+  it.each([
+    { offset: 3, notices: [listedNotice(['H4A4170517-1'])] },
+    { offset: 4, notices: [] },
+  ])('names only the items returned after in-page offset $offset', async ({ offset, notices }) => {
+    const { enrichment, page } = await search({ offset });
+    expect(page.returnedCount).toBe(4 - offset);
+    expect(enrichment.notices).toEqual(notices);
+  });
+
+  const report = {
+    dokumentstatus: {
+      dokument: {
+        dok_id: 'GU0L39',
+        doktyp: 'kf-lista',
+        rm: '2006/07',
+        titel: 'Föredragningslista',
+      },
+      dokreferens: {
+        referens: ['hc02mot1', 'gu0l39_5ooq', 'h4a4170517-1', 'GU0L39_5OOQ'].map(
+          (ref_dok_id, i) => ({ referenstyp: i === 3 ? 'kompletteras' : 'behandlar', ref_dok_id }),
+        ),
+      },
+    },
+  };
+  const read = async (args: Record<string, unknown>) => {
+    initRiksdagService({ fetch: async () => Response.json(report) });
+    const result = await runToolContract(riksdagGetDocument, { documentId: 'GU0L39', ...args });
+    const enrichment = assertSuccess(result);
+    const page = riksdagGetDocument.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    return { enrichment, page };
+  };
+
+  it('names each returned reference it does not accept once, with its status JSON link', async () => {
+    const { enrichment, page } = await read({ sections: ['references'] });
+    expect(page.references?.map((ref) => ref.documentId)).toEqual([
+      'HC02MOT1',
+      'GU0L39_5OOQ',
+      'H4A4170517-1',
+      'GU0L39_5OOQ',
+    ]);
+    expect(enrichment.notices).toEqual([
+      'riksdag_get_document does not accept 2 referenced record IDs with a hyphen or underscore suffix; read each from its status JSON: GU0L39_5OOQ at https://data.riksdagen.se/dokumentstatus/GU0L39_5OOQ.json, H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
+    ]);
+  });
+  it.each([
+    {
+      name: 'the returned reference page',
+      args: { sections: ['references'], sectionOffset: 2, sectionLimit: 1 },
+      notices: [
+        'riksdag_get_document does not accept 1 referenced record ID with a hyphen or underscore suffix; read it from its status JSON: H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
+      ],
+    },
+    { name: 'no reference page', args: { sections: ['metadata'] }, notices: [] },
+    {
+      name: 'a page of accepted references',
+      args: { sections: ['references'], sectionLimit: 1 },
+      notices: [],
+    },
+  ])('names only IDs on $name', async ({ args, notices }) => {
+    const { enrichment } = await read(args);
+    expect(enrichment.notices).toEqual(notices);
+  });
+});
+
+describe('in-document anchors', () => {
+  it('returns their link text with no portal home-page URL and no content[] source-link list', async () => {
+    initRiksdagService({
+      fetch: async () =>
+        Response.json({
+          dokumentstatus: {
+            dokument: {
+              dok_id: 'HC021924',
+              doktyp: 'mot',
+              rm: '2024/25',
+              html: '<p><a href="#_Toc1">Förslag till riksdagsbeslut</a></p><p>Hushållens syn<a href="#_ftn1">[1]</a></p><div><p><a href="#_ftnref1">[1]</a> Källa.</p><a href="#page_2"></a></div>',
+            },
+          },
+        }),
+    });
+    const result = await runToolContract(riksdagGetDocument, {
+      documentId: 'HC021924',
+      sections: ['text'],
+      textLength: 1_000_000,
+    });
+    assertSuccess(result);
+    const page = riksdagGetDocument.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(page.text).toBe(
+      'Förslag till riksdagsbeslut\n\nHushållens syn\\[1\\]\n\n\\[1\\] Källa.',
+    );
+    const content = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('');
+    expect(content).not.toContain('https://data.riksdagen.se/#');
+    expect(content).not.toContain('[source');
+  });
+});
+
+describe('ministry filter on document search', () => {
+  const GENERIC_EMPTY =
+    'No documents matched the applied filters. Use riksdag_list_reference with topic document_types or sessions, then retry riksdag_search_documents with fewer filters.';
+  /** One government-bill search page of two-row pages, with each row's published organ. */
+  function billPage(page: number, organs: string[], total: number) {
+    return {
+      dokumentlista: {
+        '@traffar': String(total),
+        '@sida': String(page),
+        ...(page * 2 < total
+          ? { '@nasta_sida': `http://data.riksdagen.se/dokumentlista/?p=${page + 1}` }
+          : {}),
+        dokument: organs.map((organ, i) => {
+          const index = (page - 1) * 2 + i + 1;
+          return {
+            dok_id: `HD03${index}`,
+            doktyp: 'prop',
+            typ: 'prop',
+            rm: '2025/26',
+            beteckning: String(index),
+            titel: `Proposition ${index}`,
+            organ,
+          };
+        }),
+      },
+    };
+  }
+
+  it('sends ministry as org, echoes it in effectiveQuery and carries it through nextCall to the next page', async () => {
+    const network = vi.fn<typeof fetch>().mockImplementation(async (request) => {
+      const page = Number(new URL(String(request)).searchParams.get('p'));
+      return Response.json(
+        billPage(
+          page,
+          page === 1
+            ? ['Justitiedepartementet', 'JUSTITIEDEPARTEMENTET']
+            : ['justitiedepartementet'],
+          3,
+        ),
+      );
+    });
+    initRiksdagService({ fetch: network });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'prop',
+      session: '2025/26',
+      ministry: ' Justitiedepartementet ',
+      pageSize: 2,
+    });
+    const enrichment = assertSuccess(result);
+    const page = riksdagSearchDocuments.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(String(network.mock.calls[0]?.[0])).toBe(
+      'https://data.riksdagen.se/dokumentlista/?doktyp=prop&org=Justitiedepartementet&p=1&rm=2025%2F26&sort=datum&sortorder=desc&sz=2&utformat=json',
+    );
+    expect(JSON.parse(enrichment.effectiveQuery)).toMatchObject({
+      ministry: 'Justitiedepartementet',
+    });
+    expect(JSON.parse(enrichment.effectiveQuery)).not.toHaveProperty('committee');
+    expect(page.items.map(({ committee }) => committee)).toEqual([
+      'Justitiedepartementet',
+      'JUSTITIEDEPARTEMENTET',
+    ]);
+    expect(page.nextCall).toEqual({
+      toolName: 'riksdag_search_documents',
+      args: {
+        documentType: 'prop',
+        session: '2025/26',
+        ministry: 'Justitiedepartementet',
+        sort: 'date',
+        page: 2,
+        pageSize: 2,
+        offset: 0,
+      },
+    });
+    const second = riksdagSearchDocuments.output.parse(
+      (await followCall(riksdagSearchDocuments, page.nextCall)).structuredContent,
+    );
+    expect(new URL(String(network.mock.calls[1]?.[0])).searchParams.get('org')).toBe(
+      'Justitiedepartementet',
+    );
+    expect(second.items.map(({ committee }) => committee)).toEqual(['justitiedepartementet']);
+    expect(second.hasMore).toBe(false);
+    expect(network).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    { name: 'an empty first page', page: 1, organs: [], offset: 0 },
+    { name: 'an empty later page', page: 3, organs: [], offset: 0 },
+    { name: 'an offset past the rows of a nonempty page', page: 1, organs: ['Ju-dep'], offset: 5 },
+  ])('explains $name with ministry set on both surfaces', async ({ page, organs, offset }) => {
+    initRiksdagService({
+      fetch: async () => Response.json(billPage(page, organs, organs.length)),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      ministry: 'Ju-dep',
+      page,
+      offset,
+    });
+    const enrichment = assertSuccess(result);
+    expect(domainText(result)).toEqual(
+      riksdagSearchDocuments.output.parse(result.structuredContent),
+    );
+    expect(result.structuredContent).toMatchObject({ items: [], returnedCount: 0, hasMore: false });
+    expect(enrichment.notices).toEqual(
+      page > 1
+        ? ['No documents were returned on this page. Retry page: 1 with unchanged filters.']
+        : offset > 0
+          ? ['The in-page offset is beyond the available rows; this is an empty terminal page.']
+          : [
+              GENERIC_EMPTY,
+              expect.stringMatching(
+                /^ministry matches .*whole.*ignoring case.*committee field of a returned prop, dir or komm row/,
+              ),
+            ],
+    );
+  });
+  it('fails a returned row of another organ as an identity mismatch on both surfaces', async () => {
+    initRiksdagService({
+      fetch: async () =>
+        Response.json(billPage(1, ['Justitiedepartementet', 'Finansdepartementet'], 2)),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'prop',
+      ministry: 'Justitiedepartementet',
+    });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: JsonRpcErrorCode.SerializationError,
+          data: {
+            reason: 'upstream_identity_mismatch',
+            recovery: { hint: expect.any(String) },
+          },
+        },
+      },
+    });
+    const hint = (result.structuredContent as { error: { data: { recovery: { hint: string } } } })
+      .error.data.recovery.hint;
+    expect(
+      result.content.map((block) => (block.type === 'text' ? block.text : '')).join(''),
+    ).toContain(hint);
+  });
+  it('rejects ministry with committee on both surfaces, naming ministry, before any request', async () => {
+    const network = vi.fn<typeof fetch>();
+    initRiksdagService({ fetch: network });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'prop',
+      committee: 'JuU',
+      ministry: 'Justitiedepartementet',
+    });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_filter',
+            field: 'ministry',
+            recovery: { hint: expect.stringMatching(/only ministry.*or only committee/) },
+          },
+        },
+      },
+    });
+    const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
+    expect(text).toMatch(/ministry and committee/);
+    expect(text).toMatch(/only ministry.*or only committee/);
+    expect(network).not.toHaveBeenCalled();
+  });
+  // The source reads `org=Ju*` and `org=Ju-de?` as wildcards and `org=Ju-dep,Fi-dep` as a list, so
+  // its rows carry other organs; passed through, they would fail as an upstream contradiction.
+  it.each(['Ju*', 'Ju-de?', 'Ju-dep,Fi-dep'])(
+    'rejects ministry %j as invalid_filter naming ministry before any request',
+    async (ministry) => {
+      const network = vi.fn<typeof fetch>();
+      initRiksdagService({ fetch: network });
+      const result = await runToolContract(riksdagSearchDocuments, {
+        documentType: 'dir',
+        ministry,
+      });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'invalid_filter',
+              field: 'ministry',
+              recovery: { hint: expect.stringMatching(/one published organ.*committee field/) },
+            },
+          },
+        },
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { message: 'ministry cannot contain *, ? or a comma.' },
+      });
+      // content[] carries the same message in Markdown encoding, where `*` reads `\*`.
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      expect(text).toContain('ministry cannot contain \\*, ? or a comma.');
+      expect(text).toMatch(/one published organ.*committee field/);
+      expect(network).not.toHaveBeenCalled();
     },
   );
 });

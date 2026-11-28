@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { RiksdagService } from '@/services/riksdag/riksdag-service.js';
 import { createToolBudget } from '@/services/riksdag/transport.js';
 import { hydrateVotePoint, loadMemberVotes } from '@/services/riksdag/votes.js';
+import { lowercaseEraVoteRow } from './vote-fixtures.js';
 
 const ballot = (avser: string, rost = 'Ja') => ({
   votering_id: 'v1',
@@ -196,6 +197,28 @@ describe('complete ballot records', () => {
       }
     },
   );
+  it('names the report status record as the decision source', async () => {
+    const service = new RiksdagService({
+      fetch: async () =>
+        Response.json({ voteringlista: { '@antal': '1', votering: ballot('sakfrågan') } }),
+    });
+    using budget = createToolBudget();
+    try {
+      const result = await hydrateVotePoint(
+        service,
+        '2024/25',
+        'KU1',
+        'HC01KU1',
+        { point: 1 },
+        budget,
+      );
+      expect(result.provenance.decisionSourceUrl).toBe(
+        'https://data.riksdagen.se/dokumentstatus/HC01KU1.json',
+      );
+    } finally {
+      service.dispose();
+    }
+  });
   it('keeps a ballot linked to another document an upstream identity mismatch', async () => {
     const service = new RiksdagService({
       fetch: async () =>
@@ -208,6 +231,118 @@ describe('complete ballot records', () => {
       await expect(
         hydrateVotePoint(service, '2024/25', 'KU1', 'HC01KU1', { point: 1 }, budget),
       ).rejects.toMatchObject({ data: { reason: 'upstream_identity_mismatch' } });
+    } finally {
+      service.dispose();
+    }
+  });
+});
+
+describe('lowercase-era party codes', () => {
+  /** A 2009/10 vote list as published: lowercase codes and the `: rm=2009/10 ` query echo. */
+  function serviceFor(rows: ReturnType<typeof lowercaseEraVoteRow>[]) {
+    return new RiksdagService({
+      fetch: async () =>
+        Response.json({
+          voteringlista: {
+            '@villkor': ': rm=2009/10 ',
+            '@antal': String(rows.length),
+            votering: rows,
+          },
+        }),
+    });
+  }
+  it('keeps passing a member-mode party filter over lowercase rows', async () => {
+    const service = serviceFor([1, 2, 3].map((index) => lowercaseEraVoteRow(index, 'fp')));
+    using budget = createToolBudget();
+    try {
+      const result = await loadMemberVotes(service, '2009/10', '0001', 'FP', budget);
+      expect(result).toMatchObject({ candidateCount: 3 });
+      expect(result.rows).toHaveLength(3);
+    } finally {
+      service.dispose();
+    }
+  });
+  it('returns member-mode rows in the reference spelling, filtered or not', async () => {
+    const rows = [lowercaseEraVoteRow(1, 'fp'), lowercaseEraVoteRow(2, 'fp')];
+    for (const party of [undefined, 'FP']) {
+      const service = serviceFor(rows);
+      using budget = createToolBudget();
+      try {
+        const result = await loadMemberVotes(service, '2009/10', '0001', party, budget);
+        expect(result.rows.map((row) => row.party)).toEqual(['FP', 'FP']);
+      } finally {
+        service.dispose();
+      }
+    }
+  });
+  it('still fails a member-mode row carrying another canonical code', async () => {
+    const service = serviceFor([lowercaseEraVoteRow(1, 's'), lowercaseEraVoteRow(2, 'm')]);
+    using budget = createToolBudget();
+    try {
+      await expect(loadMemberVotes(service, '2009/10', '0001', 'S', budget)).rejects.toMatchObject({
+        data: { reason: 'upstream_identity_mismatch' },
+      });
+    } finally {
+      service.dispose();
+    }
+  });
+  it('groups a point’s lowercase ballots under reference codes with unchanged counts', async () => {
+    const published = ['fp', 's', 'v', 'm', 'c', 'kd', 'mp', '-'];
+    const rows = published.flatMap((parti, group) =>
+      [0, 1, 2].map((member) =>
+        lowercaseEraVoteRow(group * 3 + member, parti, {
+          intressent_id: String(group * 3 + member).padStart(4, '0'),
+        }),
+      ),
+    );
+    // One votering_id per point: every ballot of the point shares it.
+    const ballots = rows.map((row) => ({ ...row, votering_id: 'E9002155-5C3F-49CC-B061-POINT2' }));
+    const service = serviceFor(ballots);
+    using budget = createToolBudget();
+    try {
+      const result = await hydrateVotePoint(
+        service,
+        '2009/10',
+        'AU1',
+        'GX01AU1',
+        { point: 2 },
+        budget,
+      );
+      expect(result.parties.map(({ party, yes, no }) => [party, yes, no]).sort()).toEqual(
+        [
+          ['FP', 2, 1],
+          ['S', 1, 2],
+          ['V', 2, 1],
+          ['M', 1, 2],
+          ['C', 2, 1],
+          ['KD', 1, 2],
+          ['MP', 2, 1],
+          ['-', 1, 2],
+        ].sort(),
+      );
+    } finally {
+      service.dispose();
+    }
+  });
+  it('merges ballots whose party code differs only in case into one group', async () => {
+    const ballots = [
+      lowercaseEraVoteRow(1, 's', { intressent_id: '0001' }),
+      { ...lowercaseEraVoteRow(2, 'S', { intressent_id: '0002' }), rost: 'Ja' },
+    ].map((row) => ({ ...row, votering_id: 'E9002155-5C3F-49CC-B061-POINT2' }));
+    const service = serviceFor(ballots);
+    using budget = createToolBudget();
+    try {
+      const result = await hydrateVotePoint(
+        service,
+        '2009/10',
+        'AU1',
+        'GX01AU1',
+        { point: 2 },
+        budget,
+      );
+      expect(result.parties).toEqual([
+        { party: 'S', avser: 'sakfrågan', yes: 1, no: 1, abstain: 0, absent: 0, otherVotes: [] },
+      ]);
     } finally {
       service.dispose();
     }

@@ -7,11 +7,13 @@ import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-c
 import {
   type DocumentRecord,
   documentDecisionSchema,
+  documentStatusUrl,
   loadDocumentStatus,
   resolveReport,
 } from './documents.js';
 import {
-  canonicalDocumentId,
+  canonicalParty,
+  canonicalRecordId,
   normalizeDocumentId,
   normalizeSession,
   reportDesignationKey,
@@ -75,7 +77,12 @@ export const memberVoteSchema = z
         'Source record timestamp at published precision; it orders member-mode rows and is not the vote date.',
       ),
     name: z.string().optional().describe('Source-authored member name.'),
-    party: z.string().optional().describe('Published party code for this vote.'),
+    party: z
+      .string()
+      .optional()
+      .describe(
+        'Party code for this vote in its riksdag_list_reference spelling; an unlisted code as published.',
+      ),
     constituency: z.string().optional().describe('Published constituency.'),
     vote: z
       .string()
@@ -112,7 +119,11 @@ const otherVoteSchema = z
 /** Party aggregates count complete published ballots without inventing missing labels. */
 export const partyVoteSchema = z
   .object({
-    party: z.string().describe('Published party code.'),
+    party: z
+      .string()
+      .describe(
+        'Party code in its riksdag_list_reference spelling; an unlisted code as published.',
+      ),
     yes: z
       .number()
       .int()
@@ -191,6 +202,12 @@ const STANDARD_VOTE_LABELS = new Map<string, 'yes' | 'no' | 'abstain' | 'absent'
   ['Frånvarande', 'absent'],
 ]);
 
+/**
+ * The most rows `voteringlista` returns for one list, with a session or without, whatever `sz`
+ * asks: a larger list arrives cut to exactly this many with `@antal` equal to it.
+ */
+const VOTE_LIST_ROW_CAP = 10_000;
+
 function identityFailure(): never {
   throw new McpError(
     JsonRpcErrorCode.SerializationError,
@@ -236,16 +253,14 @@ function memberRows(
     conditions.set('punkt', String(selection.point));
   }
   validateConditions(root['@villkor'], conditions);
-  assertCompleteCandidates(root.votering, root['@antal'], (row) =>
+  assertCompleteCandidates(root.votering, root['@antal'], VOTE_LIST_ROW_CAP, (row) =>
     JSON.stringify([row.votering_id.toUpperCase(), row.intressent_id, row.avser ?? null]),
   );
   for (const row of root.votering) {
     if (
       sourceSession(row.rm) !== session ||
       (memberId !== undefined && row.intressent_id !== memberId) ||
-      (party !== undefined &&
-        row.parti !== undefined &&
-        row.parti.toUpperCase() !== party.toUpperCase())
+      (party !== undefined && row.parti !== undefined && canonicalParty(row.parti) !== party)
     )
       identityFailure();
     if (
@@ -269,13 +284,14 @@ function memberRows(
       ...(row.punkt ? { point: row.punkt } : {}),
       systemDate: row.systemdatum,
       name: row.namn,
-      party: row.parti,
+      // 2002/03 through 2009/10 publish every code in lowercase; ballots group by the canonical code.
+      party: row.parti === undefined ? undefined : canonicalParty(row.parti),
       constituency: row.valkrets,
       vote: row.rost,
       avser: row.avser,
-      // A linked ID outside the document grammar keeps its published spelling; a row never fails the call.
+      // A linked ID outside the record grammar keeps its published spelling; a row never fails the call.
       documentId:
-        row.dok_id === undefined ? undefined : (canonicalDocumentId(row.dok_id) ?? row.dok_id),
+        row.dok_id === undefined ? undefined : (canonicalRecordId(row.dok_id) ?? row.dok_id),
       ...(row.votering_url_xml ? { sourceUrl: sourceUrl(row.votering_url_xml) } : {}),
     }))
     .sort(selection ? ballotOrder : memberOrder);
@@ -356,9 +372,7 @@ export async function loadMemberVotes(
   const upstreamQuery = queryEcho(root);
   budget.check();
   const partyRows =
-    party === undefined
-      ? candidates
-      : candidates.filter((row) => row.party?.toUpperCase() === party.toUpperCase());
+    party === undefined ? candidates : candidates.filter((row) => row.party === party);
   return {
     rows:
       selection === undefined
@@ -547,7 +561,7 @@ function aggregateBallots(rows: readonly z.infer<typeof memberVoteSchema>[]) {
     { rows: z.infer<typeof memberVoteSchema>[]; party: string; avser?: string }
   >();
   for (const row of rows) {
-    // Sparse party identities cannot establish a named party aggregate.
+    // Sparse party identities cannot establish a named party aggregate; `party` is already canonical.
     if (row.party === undefined) continue;
     const key = JSON.stringify([row.party, row.avser ?? null]);
     let group = groups.get(key);
@@ -618,7 +632,7 @@ export async function hydrateVotePoint(
     rollCallState,
     parties,
     provenance: {
-      decisionSourceUrl: `https://data.riksdagen.se/dokumentstatus/${documentId}.json`,
+      decisionSourceUrl: documentStatusUrl(documentId),
       votesSourceUrl: loaded.sourceUrl,
       ...(loaded.upstreamQuery ? { upstreamQuery: loaded.upstreamQuery } : {}),
       ...(loaded.upstreamWarnings ? { upstreamWarnings: loaded.upstreamWarnings } : {}),

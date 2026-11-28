@@ -7,6 +7,7 @@ import {
   normalizeCode,
   normalizeTokens,
   optionalString,
+  partyRenameNotice,
 } from '../../../services/riksdag/normalize.js';
 import {
   effectiveQuery,
@@ -37,7 +38,12 @@ const argsSchema = z.object({
     .describe(
       'Family-name prefix matched by the source in either register: the start of its sort name (Family,Given, so von Sydow sorts as Sydow), ignoring case but not accents, with V and W treated alike. Cannot contain %, _ or a comma.',
     ),
-  party: z.string().optional().describe('Party code or exact reference label.'),
+  party: z
+    .string()
+    .optional()
+    .describe(
+      'Party code or exact reference label from riksdag_list_reference parties, historical codes such as FP included; the register keeps one code per person, the latest.',
+    ),
   committee: z
     .string()
     .optional()
@@ -124,7 +130,9 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
       reason: 'upstream_schema_invalid',
       code: JsonRpcErrorCode.SerializationError,
       when: 'Payload violates the wire contract.',
-      recovery: 'Retry the same tool later; report repeated failures with the request identifier.',
+      recovery:
+        'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.',
+      retryable: false,
       thrownBy: 'service',
     },
     {
@@ -215,6 +223,10 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
       ],
     };
     if (input.limit > 100) enrichment.notices.push('Requested limit was clamped to 100.');
+    const renamed =
+      filters.party &&
+      partyRenameNotice(filters.party, { route: 'register', register: filters.register });
+    if (renamed) enrichment.notices.push(renamed);
     if (filters.register === 'all')
       enrichment.notices.push(
         filters.committee !== undefined || filters.familyNamePrefix !== undefined
@@ -238,21 +250,33 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
           `The source returned no current holders of ${filters.committee} for these filters; committee rosters cover current holders only.`,
         );
     }
-    if (filters.familyNamePrefix !== undefined && !candidates.length)
+    if (filters.familyNamePrefix !== undefined && !candidates.length) {
+      // party and committee also narrow the source request, so either can empty it.
+      const combined = [
+        ...(filters.party === undefined ? [] : [['party', filters.party]]),
+        ...(filters.committee === undefined ? [] : [['committee', filters.committee]]),
+      ];
+      const matching =
+        'Matching keeps accents (Åkesson, not akesson) and uses the sort name (Family,Given), which can drop particles such as von; nameContains with register all matches any part of a name.';
       enrichment.notices.push(
-        'The source returned no records for this familyNamePrefix. Matching keeps accents (Åkesson, not akesson) and uses the sort name (Family,Given), which can drop particles such as von; nameContains with register all matches any part of a name.',
+        combined.length
+          ? `The source returned no records for this familyNamePrefix combined with ${combined.map((pair) => pair.join(' ')).join(' and ')}; repeat the call without ${combined.map(([field]) => field).join(' and ')} to check the prefix alone. ${matching}`
+          : `The source returned no records for this familyNamePrefix. ${matching}`,
       );
+    }
     if (rows.some((member) => !member.detailAvailable))
       enrichment.notices.push(
         'Some entries have no published member IID: detailAvailable is false and sourceRecordId is a distinct register UUID. Read their sourceUrl; do not pass the UUID to riksdag_get_member.',
       );
-    // An empty committee or family-name response is explained above; no local filter ran.
+    // An empty committee, family-name or renamed-party response is explained above; no local filter ran.
     const sourceEmptyExplained =
       !candidates.length &&
-      (filters.committee !== undefined || filters.familyNamePrefix !== undefined);
+      (filters.committee !== undefined || filters.familyNamePrefix !== undefined || !!renamed);
     if (!rows.length && !sourceEmptyExplained)
       enrichment.notices.push(
-        'No register entries matched these local filters. Retry riksdag_search_members with sitting all or fewer name tokens; use riksdag_list_reference for party and constituency codes.',
+        !candidates.length && filters.party !== undefined
+          ? `The source returned no ${filters.register}-register records under party ${filters.party}; riksdag_list_reference with topic parties explains where each historical code occurs.`
+          : 'No register entries matched these local filters. Retry riksdag_search_members with sitting all or fewer name tokens; use riksdag_list_reference for party and constituency codes.',
       );
     budget.check();
     const items = rows.slice(filters.offset, filters.offset + filters.limit);

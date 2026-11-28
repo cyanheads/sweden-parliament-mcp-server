@@ -7,6 +7,8 @@ import {
   searchDocuments,
 } from '../../../services/riksdag/documents.js';
 import {
+  canonicalDocumentId,
+  documentSearchParty,
   formatString,
   normalizeCode,
   normalizeDateRange,
@@ -44,7 +46,18 @@ const argsSchema = z.object({
     .describe(
       'Committee code or exact reference label; a code typed without its Swedish letter resolves (fou is FöU).',
     ),
-  party: z.string().optional().describe('Party code or exact reference label.'),
+  ministry: z
+    .string()
+    .optional()
+    .describe(
+      'Publishing ministry, copied from the committee field of a returned prop, dir or komm row of the same type and period; matched whole, ignoring case; cannot contain *, ? or a comma; not with committee.',
+    ),
+  party: z
+    .string()
+    .optional()
+    .describe(
+      'Party code or exact reference label from riksdag_list_reference parties; the source files FP documents under L and KDS under KD, so those two are sent as their successor.',
+    ),
   memberId: formatString('memberId', { blank: true })
     .optional()
     .describe('Numeric member IID from riksdag_search_members, keeping leading zeros.'),
@@ -85,7 +98,7 @@ const argsSchema = z.object({
 export const riksdagSearchDocuments = tool('riksdag_search_documents', {
   title: 'Search parliamentary documents',
   description:
-    'Search Swedish parliamentary documents and consolidated SFS statutes by words, type, session, committee, party, member IID or dates, ordered by relevance or descending date. Follow nextCall for further pages; read status and text with riksdag_get_document.',
+    'Search Swedish parliamentary documents and consolidated SFS statutes by words, type, session, committee, ministry, party, member IID or dates, ordered by relevance or descending date. Follow nextCall for further pages; read status and text with riksdag_get_document.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: argsSchema,
   output: z.object({
@@ -122,7 +135,7 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Unknown code, nonconsecutive session, impossible date or reversed date range.',
+      when: 'Unknown code, nonconsecutive session, impossible date, reversed date range, ministry with committee, or ministry containing *, ? or a comma.',
       recovery:
         'Use riksdag_list_reference to check codes and identifier formats, then retry the same tool with corrected filters.',
       thrownBy: 'service',
@@ -139,7 +152,9 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       reason: 'upstream_schema_invalid',
       code: JsonRpcErrorCode.SerializationError,
       when: 'Payload violates the wire contract.',
-      recovery: 'Retry the same tool later; report repeated failures with the request identifier.',
+      recovery:
+        'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.',
+      retryable: false,
       thrownBy: 'service',
     },
     {
@@ -164,14 +179,40 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       dt = optionalString(input.documentType),
       session = optionalString(input.session),
       committee = optionalString(input.committee),
+      ministry = optionalString(input.ministry),
       party = optionalString(input.party);
+    // Both reach the source as its one organ parameter.
+    if (ministry && committee)
+      throw ctx.fail(
+        'invalid_filter',
+        'ministry and committee filter the same publishing organ; set only one of them.',
+        {
+          field: 'ministry',
+          recovery: {
+            hint: 'Keep one of the two: retry riksdag_search_documents with only ministry for a document a ministry publishes (prop, dir, komm), or only committee for a Riksdag committee document.',
+          },
+        },
+      );
+    // The source reads `*` and `?` in `org` as wildcards and a comma as a list of organs.
+    if (ministry && /[*?,]/.test(ministry))
+      throw ctx.fail('invalid_filter', 'ministry cannot contain *, ? or a comma.', {
+        field: 'ministry',
+        recovery: {
+          hint: 'Retry riksdag_search_documents with ministry set to one published organ, copied whole from the committee field of a returned prop, dir or komm row.',
+        },
+      });
     const memberId = optionalString(input.memberId);
+    // The source files some codes' documents under a successor; the code sent is the one shown.
+    const documentParty = party
+      ? documentSearchParty(normalizeCode(party, 'parties', 'party'))
+      : undefined;
     const filters: DocumentSearchFilters = {
       ...(query ? { query } : {}),
       ...(dt ? { documentType: normalizeCode(dt, 'document_types', 'documentType') } : {}),
       ...(session ? { session: normalizeSession(session) } : {}),
       ...(committee ? { committee: normalizeCode(committee, 'committees', 'committee') } : {}),
-      ...(party ? { party: normalizeCode(party, 'parties', 'party') } : {}),
+      ...(ministry ? { ministry } : {}),
+      ...(documentParty ? { party: documentParty.code } : {}),
       ...(memberId ? { memberId: normalizeMemberId(memberId) } : {}),
       sort: input.sort ?? (query ? 'relevance' : 'date'),
       ...normalizeDateRange(input.dateFrom, input.dateTo),
@@ -202,6 +243,7 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       ...(upstreamWarnings ? { upstreamWarnings } : {}),
     };
     if (input.pageSize > 200) enrichment.notices.push('Requested pageSize was clamped to 200.');
+    if (documentParty?.notice) enrichment.notices.push(documentParty.notice);
     if (skippedMemberRows > 0)
       enrichment.notices.push(
         `Skipped ${skippedMemberRows} member-profile ${skippedMemberRows === 1 ? 'row' : 'rows'} the source returned among these documents; offset indexes documents only, and totalCount still counts the skipped rows. Find members with riksdag_search_members.`,
@@ -214,9 +256,13 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       enrichment.notices.push(
         `Skipped ${skippedCalendarRows} calendar ${skippedCalendarRows === 1 ? 'row' : 'rows'} with no record ID (such as cancelled entries) the source returned among these documents; offset indexes documents only, and totalCount still counts the skipped rows.`,
       );
+    // Every record of the page reads through riksdag_get_document unless one carries a suffixed ID.
+    const pageReadable = domain.items.every(
+      ({ documentId }) => canonicalDocumentId(documentId) !== undefined,
+    );
     if (occurrenceRows > 0)
       enrichment.notices.push(
-        `Listed ${occurrenceRows} calendar ${occurrenceRows === 1 ? 'row' : 'rows'} for single event occurrences (IDs ending in -u and a number) under their event's record ID, which riksdag_get_document reads; each record keeps the date of its first listed row.`,
+        `Listed ${occurrenceRows} calendar ${occurrenceRows === 1 ? 'row' : 'rows'} for single event occurrences (IDs ending in -u and a number) under their event's record ID${pageReadable ? ', which riksdag_get_document reads' : ''}; each record keeps the date of its first listed row.`,
       );
     if (mergedRows > 0)
       enrichment.notices.push(
@@ -234,17 +280,32 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       domain.returnedCount === 0 &&
       skippedMemberRows + skippedWebPageRows + skippedCalendarRows === 0 &&
       rowWindow !== 'past'
-    )
+    ) {
       enrichment.notices.push(
         input.page > 1
           ? 'No documents were returned on this page. Retry page: 1 with unchanged filters.'
           : 'No documents matched the applied filters. Use riksdag_list_reference with topic document_types or sessions, then retry riksdag_search_documents with fewer filters.',
       );
+      // The source answers a partial or misspelled organ with no rows rather than an error.
+      if (ministry && input.page === 1)
+        enrichment.notices.push(
+          'ministry matches only a whole published organ of the requested type and period, ignoring case, and a partial or misspelled value returns no rows; copy ministry from the committee field of a returned prop, dir or komm row of the same type and period.',
+        );
+    }
     if (input.offset > domain.items.length)
       enrichment.notices.push(
         'The in-page offset is beyond the available rows; this is an empty terminal page.',
       );
     const items = domain.items.slice(input.offset);
+    const unreadable = items.flatMap(({ documentId }) =>
+      canonicalDocumentId(documentId) === undefined ? [documentId] : [],
+    );
+    if (unreadable.length > 0) {
+      const one = unreadable.length === 1;
+      enrichment.notices.push(
+        `riksdag_get_document does not accept ${unreadable.length} listed record ${one ? 'ID' : 'IDs'} with a hyphen or underscore suffix: ${unreadable.join(', ')}. Read ${one ? 'that record from its' : 'those records from their'} statusUrl (status JSON) or sourceUrl.`,
+      );
+    }
     const hasMore = input.offset <= domain.items.length && domain.hasMore;
     budget.check();
     ctx.enrich(enrichment);

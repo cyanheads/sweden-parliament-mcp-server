@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { riksdagGetMember } from '@/mcp-server/tools/definitions/get-member.tool.js';
 import { riksdagSearchMembers } from '@/mcp-server/tools/definitions/search-members.tool.js';
 import { getRiksdagService, initRiksdagService } from '@/services/riksdag/riksdag-service.js';
+import { registerPayload } from '../services/riksdag/member-fixtures.js';
 
 describe('member tool inputs', () => {
   it('applies defaults and rejects invalid numeric boundaries', () => {
@@ -212,5 +213,78 @@ describe('member tool inputs', () => {
     } finally {
       getRiksdagService().dispose();
     }
+  });
+});
+
+describe('member search notices for empty upstream filters', () => {
+  /** One search against an empty register response; its notices and its text surface. */
+  async function search(input: Record<string, unknown>) {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json(registerPayload([])));
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract<Parameters<typeof runToolContract>[0]>(
+        riksdagSearchMembers,
+        input,
+      );
+      expect(result.isError).not.toBe(true);
+      expect(network).toHaveBeenCalledTimes(1);
+      return {
+        notices: (result.structuredContent as { notices: string[] }).notices,
+        text: result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      };
+    } finally {
+      getRiksdagService().dispose();
+    }
+  }
+  /** The rename table itself is pinned in normalize.test.ts; these cases prove the wiring. */
+  it.each([
+    ['all', 'L', 'FP'],
+    ['all', 'FP', 'L'],
+    ['service', 'L', undefined],
+    ['service', 'FP', 'L'],
+  ] as const)('a %s-register %s search names %s', async (register, party, other) => {
+    const { notices, text } = await search({ register, party });
+    const notice = notices.find(
+      (entry) => entry.includes('rename') || entry.includes('former code'),
+    );
+    if (other === undefined) {
+      expect(notice).toBeUndefined();
+      expect(text).not.toContain('former code');
+      return;
+    }
+    expect(notice).toContain(`repeat the call with party ${other}`);
+    expect(text).toContain(notice);
+    // The rename notice explains the empty response; the generic party notice stays out.
+    expect(notices.join('\n')).not.toContain('explains where each historical code occurs');
+  });
+  it.each([
+    [{ party: 'L' }, 'party L', 'party'],
+    [{ committee: 'fiu' }, 'committee FiU', 'committee'],
+    [{ party: 'L', committee: 'FiU' }, 'party L and committee FiU', 'party and committee'],
+  ] as const)(
+    'names the combined filters when familyNamePrefix with %j returns nothing',
+    async (filters, combined, levers) => {
+      const expected = `The source returned no records for this familyNamePrefix combined with ${combined}; repeat the call without ${levers} to check the prefix alone. Matching keeps accents (Åkesson, not akesson) and uses the sort name (Family,Given), which can drop particles such as von; nameContains with register all matches any part of a name.`;
+      const { notices, text } = await search({
+        register: 'all',
+        familyNamePrefix: 'Pilsäter',
+        ...filters,
+      });
+      expect(notices).toContain(expected);
+      expect(notices.join('\n')).not.toContain(
+        'The source returned no records for this familyNamePrefix. ',
+      );
+      expect(text).toContain(expected);
+    },
+  );
+  it('blames the party code, not local filters, when the party alone empties the register', async () => {
+    const expected =
+      'The source returned no all-register records under party KDS; riksdag_list_reference with topic parties explains where each historical code occurs.';
+    const { notices, text } = await search({ register: 'all', party: 'KDS' });
+    expect(notices).toContain(expected);
+    expect(notices.join('\n')).not.toContain('local filters');
+    expect(text).toContain(expected);
   });
 });

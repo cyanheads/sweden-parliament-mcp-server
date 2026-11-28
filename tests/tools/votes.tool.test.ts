@@ -4,6 +4,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { riksdagGetVotes } from '@/mcp-server/tools/definitions/get-votes.tool.js';
 import { getRiksdagService, initRiksdagService } from '@/services/riksdag/riksdag-service.js';
+import { lowercaseEraVoteRow } from '../services/riksdag/vote-fixtures.js';
 
 describe('vote mode contracts', () => {
   it.each([
@@ -206,5 +207,47 @@ describe('vote mode contracts', () => {
       documentId: 'HC01KU1',
       memberId: undefined,
     });
+  });
+});
+
+/** The rename table itself is pinned in normalize.test.ts; these cases prove the member-mode wiring. */
+describe('member-mode party filters across a rename', () => {
+  it.each([
+    [
+      '2015/16',
+      "Liberalerna's main votes from before its rename carry the former code FP (Folkpartiet liberalerna), in sessions through 2015/16; repeat the call with party FP for them.",
+    ],
+    ['2016/17', undefined],
+  ] as const)('an L search in %s carries the rename notice %j', async (session, expected) => {
+    const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        voteringlista: {
+          '@antal': '1',
+          votering: [lowercaseEraVoteRow(1, 'L', { rm: session, intressent_id: '0001' })],
+        },
+      }),
+    );
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract(riksdagGetVotes, {
+        mode: 'member',
+        session,
+        memberId: '0001',
+        party: 'l',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(new URL(String(network.mock.calls[0]?.[0])).searchParams.get('parti')).toBe('L');
+      const structured = result.structuredContent as { notices: string[]; votes: unknown[] };
+      expect(structured.votes).toEqual([expect.objectContaining({ party: 'L' })]);
+      const notice = structured.notices.find((entry) => entry.includes('rename'));
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(notice).toBe(expected);
+      if (expected) expect(text).toContain(expected);
+      else expect(text).not.toContain('rename');
+    } finally {
+      getRiksdagService().dispose();
+    }
   });
 });

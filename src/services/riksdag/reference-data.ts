@@ -1785,7 +1785,11 @@ export const COMMITTEES: readonly ReferenceEntry[] = [
       'Regeringen ska samråda med riksdagen i EU-frågor. Samråd innebär att regeringen diskuterar med riksdagen om vilken linje som Sverige ska driva i EU. Regeringen diskuterar med utskotten men även med ett särskilt organ för samråd, EU-nämnden. Till skillnad från utskotten förbereder inte EU-nämnden riksdagsbeslut.',
   },
 ];
-/** Official organ rows whose type is parti, including historical/unaffiliated codes. */
+/**
+ * Official organ rows whose type is parti, including the unaffiliated `-`, then the historical codes
+ * source rows carry that the current catalog omits. Those carry their Swedish name, no English
+ * label, and an explanation of where they occur and their successor.
+ */
 export const PARTIES: readonly ReferenceEntry[] = [
   {
     code: 'S',
@@ -1840,6 +1844,66 @@ export const PARTIES: readonly ReferenceEntry[] = [
     labelSv: 'Utan partibeteckning',
     labelEn: 'Politically Independent',
     explanation: '',
+  },
+  {
+    code: 'FP',
+    labelSv: 'Folkpartiet liberalerna',
+    explanation:
+      'Historical code, absent from the current party catalog. Speeches carry FP from 1993/94 until November 2015 and main votes from 2002/03 through 2015/16; the member register keeps it on records from before the rename. Successor: L (Liberalerna), from 2015/16. Document search files these documents under L, so an FP filter there is sent as L.',
+  },
+  {
+    code: 'KDS',
+    labelSv: 'Kristdemokratiska samhällspartiet',
+    explanation:
+      'Historical code, absent from the current party catalog. Speeches carry KDS from 1993/94 through 1995/96, and one in 1997/98; it predates main votes, and the member register does not use it. Successor: KD (Kristdemokraterna), from 1996/97. Document search files these documents under KD, so a KDS filter there is sent as KD.',
+  },
+  {
+    code: 'NYD',
+    labelSv: 'Ny demokrati',
+    explanation:
+      'Historical code, absent from the current party catalog. Speeches carry NYD in 1993/94, the member register keeps it, and document search files its documents under NYD; it predates main votes. No successor code.',
+  },
+  {
+    code: 'VPK',
+    labelSv: 'Vänsterpartiet kommunisterna',
+    explanation:
+      'Historical code, absent from the current party catalog. The member register keeps it on earlier records, and document search files its documents under VPK; it predates speeches and main votes. Successor: V (Vänsterpartiet).',
+  },
+  {
+    code: 'K - VPK',
+    labelSv: 'Sveriges kommunistiska parti – Vänsterpartiet kommunisterna',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records only; it predates speeches and main votes. Successor: VPK, then V (Vänsterpartiet).',
+  },
+  {
+    code: 'BF - C',
+    labelSv: 'Bondeförbundet – Centerpartiet',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records only; it predates speeches and main votes. Successor: C (Centerpartiet).',
+  },
+  {
+    code: 'H - M',
+    labelSv: 'Högerpartiet – Moderata samlingspartiet',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records only; it predates speeches and main votes. Successor: M (Moderata samlingspartiet).',
+  },
+  {
+    code: 'FI',
+    labelSv: 'Feministiskt initiativ',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records of former Members of the European Parliament only; not a Riksdag party, so no speech or main vote carries it. No successor code.',
+  },
+  {
+    code: 'JL',
+    labelSv: 'Junilistan',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records of former Members of the European Parliament only; not a Riksdag party, so no speech or main vote carries it. No successor code.',
+  },
+  {
+    code: 'PP',
+    labelSv: 'Piratpartiet',
+    explanation:
+      'Historical code, absent from the current party catalog, found on member register records of former Members of the European Parliament only; not a Riksdag party, so no speech or main vote carries it. No successor code.',
   },
 ];
 /** Official organ rows whose type is valkrets; codes are Swedish source names. */
@@ -2539,7 +2603,7 @@ export const REFERENCE_TABLES: Readonly<Record<ReferenceTopic, readonly Referenc
       code: 'documentId',
       labelSv: 'Dokument-id',
       explanation:
-        'Copy the document ID from document search. Input matching is case-insensitive; every output field returns a document ID in one normalized spelling, ordinary IDs in uppercase (HC01FÖU1). Vote records linked from point-zero member votes have hyphenated IDs, also uppercase (H6190118-1). A report designation is not a document ID.',
+        'Copy the document ID from document search. Input matching is case-insensitive; every output field returns a document ID in one normalized spelling, ordinary IDs in uppercase (HC01FÖU1). Vote records linked from point-zero member votes have hyphenated IDs, also uppercase (H6190118-1). Document search also lists record IDs with one hyphen or underscore suffix (H3C120160205UR-FS, H4A4170517-1, GU0L39_5OOQ), which riksdag_get_document does not accept; read those from the row’s statusUrl or sourceUrl. A report designation is not a document ID.',
     },
     {
       code: 'sfs',
@@ -2607,7 +2671,7 @@ export const REFERENCE_TABLES: Readonly<Record<ReferenceTopic, readonly Referenc
       code: 'snapshot',
       labelSv: 'Daterad kodförteckning',
       explanation:
-        'Official code tables verified 2026-10-25; published sessions currently end at 2025/26 and can lag current sessions. Full traversal of a changing search corpus is not a frozen historical snapshot.',
+        'Official code tables verified 2026-10-25; published sessions currently end at 2025/26 and can lag current sessions. The parties topic adds ten historical codes, observed on source rows on 2026-11-28, that the current catalog omits; each explanation marks it historical and names any successor. Full traversal of a changing search corpus is not a frozen historical snapshot.',
     },
   ],
 };

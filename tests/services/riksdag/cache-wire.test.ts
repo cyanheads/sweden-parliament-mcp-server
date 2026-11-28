@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PublicResponseCache } from '@/services/riksdag/cache.js';
 import {
   assertCompleteCandidates,
+  assertCompleteCount,
   collectionOf,
   optionalWireString,
   sourceUrl,
@@ -147,28 +148,47 @@ describe('wire invariants', () => {
     expect(rows.safeParse('a').success).toBe(false);
   });
   it('rejects missing/mismatched counts, duplicate identities and saturated candidate sets', () => {
-    expect(() => assertCompleteCandidates([], 0, (row: string) => row)).not.toThrow();
+    expect(() => assertCompleteCandidates([], 0, 50000, (row: string) => row)).not.toThrow();
     for (const [rows, count] of [
       [['a'], undefined],
       [['a'], 2],
       [['a', 'a'], 2],
     ] as const)
-      expect(() => assertCompleteCandidates([...rows], count, (row) => row)).toThrow(
+      expect(() => assertCompleteCandidates([...rows], count, 50000, (row) => row)).toThrow(
         expect.objectContaining({
           data: expect.objectContaining({ reason: 'upstream_schema_invalid' }),
         }),
       );
-    expect(() => assertCompleteCandidates(['a'], 50000, (row) => row)).toThrow(
+    expect(() => assertCompleteCandidates(['a'], 50000, 50000, (row) => row)).toThrow(
       expect.objectContaining({ data: { reason: 'candidate_limit_reached' } }),
     );
     expect(() =>
       assertCompleteCandidates(
         Array.from({ length: 50000 }, (_, i) => String(i)),
         50000,
+        50000,
         (row) => row,
       ),
     ).toThrow(expect.objectContaining({ data: { reason: 'candidate_limit_reached' } }));
   });
+  /**
+   * The source answers a list larger than its cap with exactly the cap and reports that many, so a
+   * capped response looks complete: the cap itself is the saturation boundary, per route.
+   */
+  it.each([10000, 20000])(
+    'treats a %i-row route cap as the saturation boundary, on rows or returned count',
+    (cap) => {
+      const rows = (count: number) => Array.from({ length: count }, (_, i) => String(i));
+      const saturated = expect.objectContaining({
+        data: { reason: 'candidate_limit_reached' },
+        message: expect.stringContaining(`at most ${cap.toLocaleString('en-US')} rows`),
+      });
+      expect(() => assertCompleteCount(rows(cap), cap, cap)).toThrow(saturated);
+      expect(() => assertCompleteCount(rows(cap - 1), cap, cap)).toThrow(saturated);
+      expect(() => assertCompleteCount(rows(cap), cap - 1, cap)).toThrow(saturated);
+      expect(() => assertCompleteCount(rows(cap - 1), cap - 1, cap)).not.toThrow();
+    },
+  );
   it('resolves links without permitting credentials or executable protocols', () => {
     expect(sourceUrl('/dokument/HC01KU1')).toBe('https://data.riksdagen.se/dokument/HC01KU1');
     for (const url of ['javascript:alert(1)', 'https://user:secret@example.test/'])

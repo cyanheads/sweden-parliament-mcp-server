@@ -1,4 +1,5 @@
 /** @fileoverview Speech endpoint completeness, identities and cache admission. @module tests/services/riksdag/speeches */
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it, vi } from 'vitest';
 import { RiksdagService } from '@/services/riksdag/riksdag-service.js';
 import {
@@ -9,9 +10,12 @@ import {
 } from '@/services/riksdag/speeches.js';
 import { htmlToMarkdown } from '@/services/riksdag/text.js';
 import { createToolBudget } from '@/services/riksdag/transport.js';
+import { sharedRows, sharedUuids } from './shared-speech-fixtures.js';
 import {
+  doubledXmlResponse,
   duplicatedRows,
   duplicateUuids,
+  lowercaseEraRow,
   speechList,
   speechRow,
   speechXml,
@@ -206,7 +210,7 @@ describe('speech endpoint contracts', () => {
   ])('rejects %s before caching or local filtering', async (kind) => {
     const fixture = speechList(1);
     if (kind === 'count') fixture.anforandelista['@antal'] = '2';
-    if (kind === 'saturated') fixture.anforandelista['@antal'] = '50000';
+    if (kind === 'saturated') fixture.anforandelista['@antal'] = '20000';
     const row = fixture.anforandelista.anforande[0]!;
     if (kind === 'party') row.parti = 'M';
     if (kind === 'session') row.dok_rm = '2023/24';
@@ -239,9 +243,9 @@ describe('speech endpoint contracts', () => {
       service.dispose();
     }
   });
-  it('rejects exactly 50000 actual rows even when count claims fewer', async () => {
-    const fixture = speechList(50000);
-    fixture.anforandelista['@antal'] = '49999';
+  it('rejects exactly 20000 actual rows, the source list cap, even when count claims fewer', async () => {
+    const fixture = speechList(20000);
+    fixture.anforandelista['@antal'] = '19999';
     const service = new RiksdagService({ fetch: async () => Response.json(fixture) });
     using budget = createToolBudget();
     try {
@@ -251,6 +255,14 @@ describe('speech endpoint contracts', () => {
     } finally {
       service.dispose();
     }
+  });
+  it('accepts a complete 19999-row list, one row below the cap', async () => {
+    await expect(
+      loadList(
+        '19999',
+        Array.from({ length: 19999 }, (_, index) => speechRow(index + 1)),
+      ),
+    ).resolves.toMatchObject({ records: { length: 19999 }, collapsedCount: 0 });
   });
   it('collapses rows identical except unread fields to the lowest source UUID in either row order', async () => {
     const [inOrder, reversed] = await Promise.all(
@@ -272,7 +284,7 @@ describe('speech endpoint contracts', () => {
     expect(inOrder?.collapsedCount).toBe(2);
     expect(reversed).toEqual({ ...inOrder, retrievedAt: reversed?.retrievedAt });
   });
-  it('checks @antal and the 50000-row boundary against raw rows before collapsing', async () => {
+  it('checks @antal and the 20000-row cap against raw rows before collapsing', async () => {
     const rows = [speechRow(1), ...duplicatedRows(2)];
     await expect(loadList('3', rows)).resolves.toMatchObject({
       collapsedCount: 1,
@@ -281,8 +293,9 @@ describe('speech endpoint contracts', () => {
     await expect(loadList('2', rows)).rejects.toMatchObject({
       data: { reason: 'upstream_schema_invalid' },
     });
-    const saturated = Array.from({ length: 25000 }, (_, index) => duplicatedRows(index + 1)).flat();
-    await expect(loadList('49999', saturated)).rejects.toMatchObject({
+    // 20,000 raw rows that collapse to 10,000 speeches, below the cap.
+    const saturated = Array.from({ length: 10000 }, (_, index) => duplicatedRows(index + 1)).flat();
+    await expect(loadList('19999', saturated)).rejects.toMatchObject({
       data: { reason: 'candidate_limit_reached' },
     });
   });
@@ -303,21 +316,122 @@ describe('speech endpoint contracts', () => {
         .filter((change) => key !== 'session' || change !== 'differs')
         .map((change) => ({ key, change })),
     ),
-  )('rejects a repeated speechId whose $key $change, before caching', async ({ key, change }) => {
-    const network = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({
-        anforandelista: {
-          '@antal': '2',
-          anforande: conflictingCopies(duplicatedRows(1), key, change),
-        },
-      }),
+  )(
+    'keeps both copies of a repeated speechId whose $key $change as distinct speeches, caching the list',
+    async ({ key, change }) => {
+      const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+        Response.json({
+          anforandelista: {
+            '@antal': '2',
+            anforande: conflictingCopies(duplicatedRows(1, true), key, change),
+          },
+        }),
+      );
+      const service = new RiksdagService({ fetch: network });
+      using budget = createToolBudget();
+      // One copy publishing the related document and one leaving it out are the same speech.
+      const linkedCopy = key === 'relatedDocumentId' && change === 'is absent from one copy';
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const { records, collapsedCount, unlinkedCount, sharedSpeechIds } =
+            await loadSpeechCandidates(service, budget, filters);
+          const { lowest, highest } = duplicateUuids(1);
+          expect(records.map((record) => record.sourceSpeechId)).toEqual(
+            linkedCopy ? [lowest] : [lowest, highest],
+          );
+          expect([collapsedCount, unlinkedCount, [...sharedSpeechIds]]).toEqual(
+            linkedCopy ? [0, 1, []] : [0, 0, ['HC091-1']],
+          );
+          if (linkedCopy) expect(records[0]?.relatedDocumentId).toBe('HC01KU1');
+          else expect(records[0]?.[key]).not.toEqual(records[1]?.[key]);
+        }
+        expect(network).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+  it('keeps distinct speeches the source lists under one speechId, ordered by source UUID in either row order', async () => {
+    const [inOrder, reversed] = await Promise.all(
+      [false, true].map((highestFirst) =>
+        loadList('4', [speechRow(1), ...sharedRows(2, highestFirst), speechRow(3)]),
+      ),
     );
+    expect(
+      inOrder?.records.map((record) => [record.speechId, record.sourceSpeechId, record.speaker]),
+    ).toEqual([
+      ['HC091-1', 'synthetic-uuid-1', 'Synthetic Speaker'],
+      ['HC091-2', sharedUuids(2).lowest, 'Synthetic Speaker'],
+      ['HC091-2', sharedUuids(2).highest, 'Other Speaker'],
+      ['HC091-3', 'synthetic-uuid-3', 'Synthetic Speaker'],
+    ]);
+    expect(inOrder?.collapsedCount).toBe(0);
+    expect(inOrder?.sharedSpeechIds).toEqual(new Set(['HC091-2']));
+    expect(reversed).toEqual({ ...inOrder, retrievedAt: reversed?.retrievedAt });
+  });
+  it('collapses an identical copy beside a distinct speech under one speechId in any row order', async () => {
+    const [own, other] = sharedRows(2);
+    const copy = { ...own!, anforande_id: `50${own!.anforande_id.slice(2)}` };
+    const orders = [
+      [own, other, copy],
+      [copy, other, own],
+      [other, copy, own],
+    ];
+    const results = await Promise.all(orders.map((rows) => loadList('3', rows)));
+    for (const result of results) {
+      expect(result.records.map((record) => record.sourceSpeechId)).toEqual([
+        sharedUuids(2).lowest,
+        sharedUuids(2).highest,
+      ]);
+      expect(result.collapsedCount).toBe(1);
+      expect(result).toEqual({ ...results[0], retrievedAt: result.retrievedAt });
+    }
+  });
+  it.each([false, true])(
+    'collapses copies sharing a source UUID when only one links a document, keeping the link (linked first: %s)',
+    async (linkedFirst) => {
+      const linked = { ...speechRow(1), rel_dok_id: 'H110447' };
+      const unlinked = { ...speechRow(1), rel_dok_id: '' };
+      const result = await loadList(
+        '3',
+        linkedFirst ? [linked, unlinked, speechRow(2)] : [unlinked, linked, speechRow(2)],
+      );
+      expect(result).toMatchObject({
+        collapsedCount: 0,
+        unlinkedCount: 1,
+        records: [
+          { speechId: 'HC091-1', sourceSpeechId: 'synthetic-uuid-1', relatedDocumentId: 'H110447' },
+          { speechId: 'HC091-2', relatedDocumentId: undefined },
+        ],
+      });
+      expect(result.sharedSpeechIds.size).toBe(0);
+    },
+  );
+  it.each([
+    ['share a source UUID', { anforande_id: duplicateUuids(1).lowest }],
+    ['share a source UUID but link different documents', { rel_dok_id: 'HC01KU2' }],
+    ['lack a source UUID on one copy', { anforande_id: undefined }],
+  ])('rejects distinct copies that %s, before caching', async (_case, change) => {
+    const [first, second] = duplicatedRows(1).map((row) => ({ ...row, rel_dok_id: 'HC01KU1' }));
+    const copy = {
+      ...second!,
+      anforande_id: first!.anforande_id,
+      talare: 'Other Speaker',
+      ...change,
+    };
+    if ('rel_dok_id' in change) copy.talare = first!.talare;
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ anforandelista: { '@antal': '2', anforande: [first, copy] } }),
+      );
     const service = new RiksdagService({ fetch: network });
     using budget = createToolBudget();
     try {
       for (let attempt = 0; attempt < 2; attempt++)
         await expect(loadSpeechCandidates(service, budget, filters)).rejects.toMatchObject({
-          data: { reason: 'upstream_schema_invalid' },
+          message: 'The source returned conflicting records under one speech retrieval ID.',
+          data: { reason: 'upstream_schema_invalid', retryable: false },
         });
       expect(network).toHaveBeenCalledTimes(2);
     } finally {
@@ -383,24 +497,7 @@ describe('doubled speech detail', () => {
     );
   }
   /** Loads speech 1 twice from one service answering with this body. */
-  async function loadTwice(response: string) {
-    const network = vi.fn<typeof fetch>().mockImplementation(
-      async () =>
-        new Response(response, {
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        }),
-    );
-    const service = new RiksdagService({ fetch: network });
-    using budget = createToolBudget();
-    try {
-      const outcomes = [];
-      for (let attempt = 0; attempt < 2; attempt++)
-        outcomes.push(await loadSpeechDetail(service, budget, 'HC091-1').catch((error) => error));
-      return { outcomes, requests: network.mock.calls.length };
-    } finally {
-      service.dispose();
-    }
-  }
+  const loadTwice = (response: string) => loadEach(response, [undefined, undefined]);
 
   it.each([false, true])(
     'decodes the doubled XML body like its JSON record and keeps the lowest source UUID (highest first: %s)',
@@ -441,7 +538,7 @@ describe('doubled speech detail', () => {
     });
   });
   it.each([
-    ['anforandetext', '<p>Annan text</p>', 'upstream_schema_invalid'],
+    ['dok_id', 'HC092', 'upstream_identity_mismatch'],
     ['anforande_nummer', '2', 'upstream_identity_mismatch'],
   ])('rejects doubled records that differ in %s without caching', async (field, value, reason) => {
     const [first, second] = doubled();
@@ -451,15 +548,121 @@ describe('doubled speech detail', () => {
     for (const outcome of outcomes) expect(outcome).toMatchObject({ data: { reason } });
     expect(requests).toBe(2);
   });
-  it.each(sharedFields.flatMap((key) => fieldChanges.map((change) => ({ key, change }))))(
-    'rejects doubled records whose $key $change, without caching',
-    async ({ key, change }) => {
-      const { outcomes, requests } = await loadTwice(
-        speechXml(conflictingCopies(doubled(), key, change)),
+  /** Loads speech 1 once per selection from one service: `undefined` asks for the sole record. */
+  async function loadEach(response: string, selections: (string | undefined)[]) {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => doubledXmlResponse(response));
+    const service = new RiksdagService({ fetch: network });
+    using budget = createToolBudget();
+    try {
+      const outcomes = [];
+      for (const uuid of selections)
+        outcomes.push(
+          await loadSpeechDetail(
+            service,
+            budget,
+            'HC091-1',
+            uuid === undefined
+              ? undefined
+              : (records) => records.find((record) => record.sourceSpeechId === uuid),
+          ).catch((error) => error),
+        );
+      return { outcomes, requests: network.mock.calls.length };
+    } finally {
+      service.dispose();
+    }
+  }
+  /** Speech 1 read from a JSON detail holding only this record. */
+  async function soleRead(record: Record<string, string>) {
+    const service = new RiksdagService({ fetch: async () => Response.json({ anforande: record }) });
+    using budget = createToolBudget();
+    try {
+      const loaded = await loadSpeechDetail(service, budget, 'HC091-1');
+      if (!loaded.found) throw new Error('Expected the sole record.');
+      return loaded;
+    } finally {
+      service.dispose();
+    }
+  }
+  /** Doubled records alike except `key`, or except their bodies. */
+  const distinctRecords = [
+    ...sharedFields.flatMap((key) =>
+      fieldChanges.map((change) => ({
+        name: `${key} ${change}`,
+        records: conflictingCopies(doubled(), key, change),
+      })),
+    ),
+    {
+      name: 'anforandetext differs',
+      records: doubled().map((record, index) =>
+        index === 0 ? record : { ...record, anforandetext: '<p>Annan text</p>' },
+      ),
+    },
+  ].filter(({ name }) => name !== 'relatedDocumentId is absent from one copy');
+
+  it.each(distinctRecords)(
+    'keeps doubled records whose $name as distinct speeches, each read by source UUID from one request',
+    async ({ records }) => {
+      const { lowest, highest } = duplicateUuids(1);
+      const { outcomes, requests } = await loadEach(speechXml(records), [
+        undefined,
+        highest,
+        lowest,
+        'absent-uuid',
+      ]);
+      const [sole, high, low, absent] = outcomes;
+      expect(sole).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `The source lists 2 distinct speeches under speechId HC091-1; sourceSpeechId selects one: ${lowest}, ${highest}.`,
+        data: { reason: 'ambiguous_speech_id', retryable: false },
+      });
+      // Each selection reads exactly what a JSON detail holding only that record returns.
+      const [ownLow, ownHigh] = await Promise.all(records.map(soleRead));
+      expect([low?.record, low?.text]).toEqual([ownLow?.record, ownLow?.text]);
+      expect([high?.record, high?.text]).toEqual([ownHigh?.record, ownHigh?.text]);
+      expect([low?.record?.sourceSpeechId, high?.record?.sourceSpeechId]).toEqual([
+        lowest,
+        highest,
+      ]);
+      expect([high?.recordCount, low?.recordCount]).toEqual([2, 2]);
+      expect(absent).toEqual({
+        found: false,
+        retrievedAt: expect.any(String),
+        sourceSpeechIds: [lowest, highest],
+      });
+      expect(requests).toBe(1);
+    },
+  );
+  it('reads the only record by its source UUID and misses any other', async () => {
+    const { lowest } = duplicateUuids(1);
+    const { outcomes, requests } = await loadEach(speechXml(doubled()), [lowest, 'absent-uuid']);
+    expect(outcomes[0]).toMatchObject({
+      found: true,
+      recordCount: 1,
+      record: { sourceSpeechId: lowest },
+      text: htmlToMarkdown(body),
+    });
+    expect(outcomes[1]).toMatchObject({ found: false, sourceSpeechIds: [lowest] });
+    expect(requests).toBe(1);
+  });
+  it.each([false, true])(
+    'collapses doubled records sharing a source UUID when only one links a document (linked first: %s)',
+    async (linkedFirst) => {
+      const [linked, unlinked] = doubled().map((record, index) => ({
+        ...record,
+        anforande_id: duplicateUuids(1).lowest,
+        rel_dok_id: index === 0 ? 'H110447' : '',
+      }));
+      const { outcomes } = await loadEach(
+        speechXml(linkedFirst ? [linked!, unlinked!] : [unlinked!, linked!]),
+        [undefined],
       );
-      for (const outcome of outcomes)
-        expect(outcome).toMatchObject({ data: { reason: 'upstream_schema_invalid' } });
-      expect(requests).toBe(2);
+      expect(outcomes[0]).toMatchObject({
+        found: true,
+        recordCount: 1,
+        record: { sourceSpeechId: duplicateUuids(1).lowest, relatedDocumentId: 'H110447' },
+      });
     },
   );
   it.each([
@@ -543,5 +746,83 @@ describe('doubled speech detail', () => {
         message: 'Riksdagen returned malformed speech XML.',
         data: { reason: 'upstream_schema_invalid' },
       });
+  });
+});
+
+describe('published party codes', () => {
+  /** One session's candidate list on a fresh service, filtered by `party` when given. */
+  async function loadSession(rows: unknown[], session: string, party?: string) {
+    const service = new RiksdagService({
+      fetch: async () =>
+        Response.json({ anforandelista: { '@antal': String(rows.length), anforande: rows } }),
+    });
+    using budget = createToolBudget();
+    try {
+      return await loadSpeechCandidates(service, budget, {
+        session,
+        speechType: 'all',
+        ...(party === undefined ? {} : { party }),
+      });
+    } finally {
+      service.dispose();
+    }
+  }
+  it('keeps uppercase codes from 2010/11 on, under a filter and without one', async () => {
+    const rows = [1, 2].map((number) => ({
+      ...lowercaseEraRow(number, 'M', '2010/11'),
+      talare: `SYNTHETIC SPEAKER ${number} (M)`,
+    }));
+    for (const party of [undefined, 'M'])
+      await expect(loadSession(rows, '2010/11', party)).resolves.toMatchObject({
+        records: [{ party: 'M' }, { party: 'M' }],
+      });
+  });
+  it('keeps a code outside the reference table as published and never fails an unfiltered search', async () => {
+    const { records } = await loadSession([lowercaseEraRow(1, 'xyz')], '2005/06');
+    expect(records).toMatchObject([{ party: 'xyz', speaker: 'SYNTHETIC SPEAKER 1 (xyz)' }]);
+  });
+  it('passes a lowercase-era party filter and returns the reference spelling', async () => {
+    const rows = [1, 2, 3].map((number) => lowercaseEraRow(number, 's'));
+    const { records } = await loadSession(rows, '2005/06', 'S');
+    expect(records.map((record) => record.party)).toEqual(['S', 'S', 'S']);
+    // The published speaker text keeps its source spelling.
+    expect(records[0]?.speaker).toBe('SYNTHETIC SPEAKER 1 (s)');
+  });
+  it('still fails a filtered search whose row carries another canonical code', async () => {
+    const rows = [lowercaseEraRow(1, 's'), lowercaseEraRow(2, 'm')];
+    await expect(loadSession(rows, '2005/06', 'S')).rejects.toMatchObject({
+      data: { reason: 'upstream_identity_mismatch' },
+    });
+    await expect(loadSession([lowercaseEraRow(1, 'fp')], '2005/06', 'L')).rejects.toMatchObject({
+      data: { reason: 'upstream_identity_mismatch' },
+    });
+  });
+  it('canonicalizes every 1993/94 code in an unfiltered search and in get mode', async () => {
+    const published = ['s', 'fp', 'kds', 'nyd', 'm', '-'];
+    const rows = published.map((parti, index) => lowercaseEraRow(index + 1, parti, '1993/94'));
+    const { records } = await loadSession(rows, '1993/94');
+    expect(records.map((record) => record.party)).toEqual(['S', 'FP', 'KDS', 'NYD', 'M', '-']);
+    const detail = lowercaseEraRow(3, 'kds', '1993/94');
+    const service = new RiksdagService({
+      fetch: async () => Response.json({ anforande: { ...detail, anforandetext: '<p>Text</p>' } }),
+    });
+    using budget = createToolBudget();
+    try {
+      await expect(loadSpeechDetail(service, budget, 'GH09124-3')).resolves.toMatchObject({
+        found: true,
+        record: { party: 'KDS', speaker: 'SYNTHETIC SPEAKER 3 (kds)' },
+      });
+    } finally {
+      service.dispose();
+    }
+  });
+  it('collapses two copies that differ only in the case of their party code', async () => {
+    const [copy, other] = duplicatedRows(1);
+    const { records, collapsedCount } = await loadList('2', [
+      { ...copy, parti: 's' },
+      { ...other, parti: 'S' },
+    ]);
+    expect(collapsedCount).toBe(1);
+    expect(records).toMatchObject([{ party: 'S' }]);
   });
 });

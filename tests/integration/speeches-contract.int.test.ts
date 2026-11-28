@@ -9,7 +9,13 @@ import { getRiksdagService, initRiksdagService } from '@/services/riksdag/riksda
 import { speechSchema } from '@/services/riksdag/speeches.js';
 import { continuationArgs } from '../services/riksdag/continuation-fixtures.js';
 import {
+  sharedDetail,
+  sharedRows,
+  sharedUuids,
+} from '../services/riksdag/shared-speech-fixtures.js';
+import {
   detailRecord,
+  doubledXmlResponse,
   duplicatedRows,
   duplicateUuids,
   publishedListRow,
@@ -844,9 +850,7 @@ describe('duplicated source speeches', () => {
       const copies = rows.filter((row) => row.anforande_nummer === number);
       const anforandetext = `<p>Body ${number}</p>`;
       return copies.length > 1
-        ? new Response(speechXml(copies.map((row) => xmlDetailRecord(row, anforandetext))), {
-            headers: { 'content-type': 'application/json; charset=utf-8' },
-          })
+        ? doubledXmlResponse(speechXml(copies.map((row) => xmlDetailRecord(row, anforandetext))))
         : Response.json({ anforande: { ...copies[0], anforandetext } });
     });
     initRiksdagService({ fetch: network });
@@ -988,6 +992,52 @@ describe('duplicated source speeches', () => {
   });
 });
 
+describe('duplicated source speeches missing a related-document link', () => {
+  const linkNotice = (count: number) =>
+    `Merged ${count} duplicate source ${count === 1 ? 'row that leaves' : 'rows that leave'} out the related document another copy of the same speech links; each speech is counted and listed once, keeping that relatedDocumentId.`;
+  /** The 2013/14 shape: one speech listed twice under one speechId and one source UUID, one copy without rel_dok_id. */
+  function linkPair(number: number) {
+    return [
+      { ...speechRow(number), rel_dok_id: 'H110447' },
+      { ...speechRow(number), rel_dok_id: '' },
+    ];
+  }
+  async function notices(rows: ReturnType<typeof speechRow>[]) {
+    initRiksdagService({
+      fetch: async () =>
+        Response.json({ anforandelista: { '@antal': String(rows.length), anforande: rows } }),
+    });
+    const result = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      textCount: 0,
+    });
+    const page = success(result);
+    return {
+      page,
+      notices: z.object(successEnrichment).parse(result.structuredContent).notices,
+    };
+  }
+  it('counts a link-only merge in its own notice, never as identical apart from the source UUID', async () => {
+    const { page, notices: found } = await notices([speechRow(1), ...linkPair(2), speechRow(3)]);
+    expect(page).toMatchObject({ candidateCount: 3, totalCount: 3 });
+    expect(page.items?.[1]).toMatchObject({ speechId: 'HC091-2', relatedDocumentId: 'H110447' });
+    expect(found).toContain(linkNotice(1));
+    expect(found.filter((notice) => notice.startsWith('Collapsed '))).toEqual([]);
+  });
+  it('keeps the identical-copy notice byte-identical beside link-only merges', async () => {
+    const { page, notices: found } = await notices([
+      ...linkPair(1),
+      ...duplicatedRows(2),
+      ...linkPair(3),
+    ]);
+    expect(page).toMatchObject({ candidateCount: 3, totalCount: 3 });
+    expect(found).toContain(
+      'Collapsed 1 duplicate source row: the source publishes some speeches twice under one speechId, identical apart from the source UUID; each is counted and listed once, keeping the lowest sourceSpeechId.',
+    );
+    expect(found).toContain(linkNotice(2));
+  });
+});
+
 describe('speech hydration metadata', () => {
   const textKeys = [
     'textState',
@@ -1077,4 +1127,412 @@ describe('speech hydration metadata', () => {
       }
     },
   );
+});
+
+describe('speech continuations without a shared speechId', () => {
+  it('keeps the exact get calls, notices and get query of a session without a shared speechId', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    initRiksdagService({
+      fetch: async (url) => {
+        if (String(url).includes('anforandelista')) return Response.json(speechList(3));
+        const number = Number(/-(\d+)\.json/.exec(String(url))?.[1]);
+        return Response.json({
+          anforande: { ...speechRow(number), anforandetext: `<p>${body}</p>` },
+        });
+      },
+    });
+    const result = await runToolContract(riksdagSearchSpeeches, { session: '2024/25', limit: 2 });
+    const page = success(result);
+    expect(JSON.stringify(page.items?.map((item) => item.nextTextCall))).toBe(
+      JSON.stringify([
+        {
+          toolName: 'riksdag_search_speeches',
+          args: {
+            mode: 'get',
+            speechId: 'HC091-1',
+            textOffset: 8000,
+            revision: page.items?.[0]?.textRevision,
+          },
+        },
+        { toolName: 'riksdag_search_speeches', args: { mode: 'get', speechId: 'HC091-2' } },
+      ]),
+    );
+    expect(z.object(successEnrichment).parse(result.structuredContent).notices).toEqual([
+      'headingContains matches heading and subheading tokens locally; speech body text is not searched. The total describes the complete validated source candidate response.',
+    ]);
+    const get = await runToolContract(riksdagSearchSpeeches, { mode: 'get', speechId: 'HC091-1' });
+    const item = success(get).item;
+    expect(JSON.stringify(item?.nextTextCall)).toBe(
+      JSON.stringify({
+        toolName: 'riksdag_search_speeches',
+        args: { mode: 'get', speechId: 'HC091-1', textOffset: 8000, revision: item?.textRevision },
+      }),
+    );
+    expect(z.object(successEnrichment).parse(get.structuredContent)).toMatchObject({
+      effectiveQuery: '{"mode":"get","speechId":"HC091-1","textOffset":0}',
+      notices: [],
+    });
+  });
+  it('keeps the get call of a member-filtered row whose detail holds several speeches', async () => {
+    const [own] = sharedRows(1);
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (url) =>
+        String(url).includes('anforandelista')
+          ? Response.json({ anforandelista: { '@antal': '1', anforande: own } })
+          : sharedDetail(sharedRows(1), ['<p>Own</p>', '<p>Other</p>']),
+      );
+    initRiksdagService({ fetch: network });
+    const result = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      memberId: '0001',
+      textCount: 0,
+    });
+    const page = success(result);
+    expect(page).toMatchObject({ candidateCount: 1, totalCount: 1 });
+    expect(JSON.stringify(page.items?.[0]?.nextTextCall)).toBe(
+      '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
+    );
+    expect(z.object(successEnrichment).parse(result.structuredContent).notices).toHaveLength(1);
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('distinct speeches under one speechId', () => {
+  const { lowest, highest } = sharedUuids(2);
+  const headingNotice =
+    'headingContains matches heading and subheading tokens locally; speech body text is not searched. The total describes the complete validated source candidate response.';
+  const sharedNotice =
+    '1 speechId names several distinct source speeches: HC091-2. Each speech is its own item, counted in candidateCount and totalCount and ordered by sourceSpeechId; get mode reads one with its speechId and sourceSpeechId.';
+  const getArgs = (sourceSpeechId?: string) => ({
+    mode: 'get' as const,
+    speechId: 'HC091-2',
+    ...(sourceSpeechId === undefined ? {} : { sourceSpeechId }),
+  });
+  const notices = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    z.object(successEnrichment).parse(result.structuredContent).notices;
+
+  /**
+   * Speeches 1 and 3, two distinct speeches under HC091-2 (the higher source UUID first when
+   * `highestFirst`) and speech 4 published twice identically. A detail serves every listed record
+   * `served` keeps, each with `bodies[sourceSpeechId]` or a body naming its speaker or number.
+   */
+  function sharedSession({
+    highestFirst = false,
+    bodies = {} as Record<string, string>,
+    served = (_row: { anforande_id: string }): boolean => true,
+  } = {}) {
+    const rows = [speechRow(1), ...sharedRows(2, highestFirst), speechRow(3), ...duplicatedRows(4)];
+    const body = (row: (typeof rows)[number]) =>
+      bodies[row.anforande_id] ??
+      `<p>Body ${row.anforande_nummer === '2' ? row.talare : row.anforande_nummer}</p>`;
+    const network = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url).includes('anforandelista'))
+        return Response.json({
+          anforandelista: { '@antal': String(rows.length), anforande: rows },
+        });
+      const number = /-(\d+)\.json/.exec(String(url))?.[1];
+      const copies = rows.filter((row) => row.anforande_nummer === number && served(row));
+      if (!copies.length) return new Response('', { status: 404 });
+      return copies.length > 1
+        ? doubledXmlResponse(speechXml(copies.map((row) => xmlDetailRecord(row, body(row)))))
+        : Response.json({ anforande: { ...copies[0], anforandetext: body(copies[0]!) } });
+    });
+    initRiksdagService({ fetch: network });
+    return network;
+  }
+  const detailRequests = (network: ReturnType<typeof sharedSession>, speechId: string) =>
+    network.mock.calls.filter(([url]) => String(url).includes(`/anforande/${speechId}.json`))
+      .length;
+
+  it('counts, orders and pages both speeches under one speechId beside the collapse notice on both surfaces', async () => {
+    const pages = [];
+    for (const highestFirst of [false, true]) {
+      sharedSession({ highestFirst });
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        limit: 2,
+        textCount: 0,
+      });
+      pages.push(success(result));
+      expect(notices(result)).toEqual([
+        headingNotice,
+        'Collapsed 1 duplicate source row: the source publishes some speeches twice under one speechId, identical apart from the source UUID; each is counted and listed once, keeping the lowest sourceSpeechId.',
+        sharedNotice,
+      ]);
+    }
+    expect(pages[1]).toEqual(pages[0]);
+    const [first] = pages;
+    expect(first).toMatchObject({
+      candidateCount: 5,
+      totalCount: 5,
+      returnedCount: 2,
+      hasMore: true,
+    });
+    const reached = [];
+    let page = first!;
+    for (;;) {
+      reached.push(...(page.items ?? []).map((item) => [item.speechId, item.sourceSpeechId]));
+      if (!page.nextCall) break;
+      page = await followed(page.nextCall);
+      expect(page).toMatchObject({ candidateCount: 5, totalCount: 5, revision: first!.revision });
+    }
+    expect(reached).toEqual([
+      ['HC091-1', 'synthetic-uuid-1'],
+      ['HC091-2', lowest],
+      ['HC091-2', highest],
+      ['HC091-3', 'synthetic-uuid-3'],
+      ['HC091-4', duplicateUuids(4).lowest],
+    ]);
+    const past = success(
+      await runToolContract(riksdagSearchSpeeches, { session: '2024/25', offset: 5, textCount: 0 }),
+    );
+    expect(past).toMatchObject({ items: [], totalCount: 5, hasMore: false });
+  });
+  it('names a shared speechId only when a filtered row carries it, and keeps the selector on that row', async () => {
+    sharedSession();
+    const other = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      headingContains: 'kammaren',
+      textCount: 0,
+    });
+    expect(success(other)).toMatchObject({ candidateCount: 5, totalCount: 1 });
+    expect(success(other).items?.[0]?.nextTextCall?.args).toEqual(getArgs(highest));
+    expect(notices(other)).toContain(sharedNotice);
+    const own = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      headingContains: 'miljön',
+      offset: 1,
+      limit: 1,
+      textCount: 0,
+    });
+    expect(success(own)).toMatchObject({ totalCount: 4, items: [{ sourceSpeechId: lowest }] });
+    expect(success(own).items?.[0]?.nextTextCall?.args).toEqual(getArgs(lowest));
+    expect(notices(own)).toContain(sharedNotice);
+    const empty = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      headingContains: 'okänd',
+      textCount: 0,
+    });
+    expect(success(empty)).toMatchObject({ items: [], totalCount: 0 });
+    expect(notices(empty)).not.toContain(sharedNotice);
+  });
+  it('gives each shared row a get call with its sourceSpeechId, reading that speech and the sibling from one request', async () => {
+    vi.useFakeTimers();
+    const network = sharedSession();
+    const page = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        offset: 0,
+        limit: 3,
+        textCount: 0,
+      }),
+    );
+    expect(page.items?.map((item) => JSON.stringify(item.nextTextCall?.args))).toEqual([
+      '{"mode":"get","speechId":"HC091-1"}',
+      JSON.stringify(getArgs(lowest)),
+      JSON.stringify(getArgs(highest)),
+    ]);
+    const own = await followed(page.items?.[1]?.nextTextCall);
+    const sibling = await followed(page.items?.[2]?.nextTextCall);
+    expect(own).toMatchObject({ found: true, speechId: 'HC091-2' });
+    expect(own.item).toMatchObject({
+      sourceSpeechId: lowest,
+      memberId: '0001',
+      speaker: 'Synthetic Speaker',
+      text: 'Body Synthetic Speaker',
+    });
+    expect(sibling.item).toMatchObject({
+      sourceSpeechId: highest,
+      memberId: '0002',
+      speaker: 'Other Speaker',
+      heading: 'Kammaren åtskildes',
+      text: 'Body Other Speaker',
+    });
+    expect(own.revision).not.toBe(sibling.revision);
+    expect(detailRequests(network, 'HC091-2')).toBe(1);
+    await vi.advanceTimersByTimeAsync(299_000);
+    expect(await followed(page.items?.[2]?.nextTextCall)).toEqual(sibling);
+    expect(detailRequests(network, 'HC091-2')).toBe(1);
+  });
+  it('keeps sourceSpeechId in every get continuation to the end of that speech', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    sharedSession({ bodies: { [highest]: `<p>${body}</p>` } });
+    let get = success(
+      await runToolContract(riksdagSearchSpeeches, { ...getArgs(highest), textLength: 5000 }),
+    );
+    expect(get.item?.nextTextCall?.args).toEqual({
+      ...getArgs(highest),
+      textOffset: 5000,
+      revision: get.revision,
+      textLength: 5000,
+    });
+    let combined = get.item!.text!;
+    while (get.item?.nextTextCall) {
+      get = await followed(get.item.nextTextCall);
+      combined += get.item!.text;
+    }
+    expect(combined).toBe(body);
+  });
+  it('hydrates each shared row with its own text from one detail request', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    const network = sharedSession({ bodies: { [lowest]: `<p>${body}</p>` } });
+    const page = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        offset: 1,
+        limit: 2,
+        textCount: 2,
+      }),
+    );
+    const [own, sibling] = page.items!;
+    expect(own).toMatchObject({ sourceSpeechId: lowest, textState: 'included', textHasMore: true });
+    expect(own?.nextTextCall?.args).toEqual({
+      ...getArgs(lowest),
+      textOffset: 8000,
+      revision: own?.textRevision,
+    });
+    expect(sibling).toMatchObject({
+      sourceSpeechId: highest,
+      textState: 'included',
+      text: 'Body Other Speaker',
+    });
+    expect(sibling).not.toHaveProperty('nextTextCall');
+    expect(detailRequests(network, 'HC091-2')).toBe(1);
+    const tail = await followed(own?.nextTextCall);
+    expect(own!.text! + tail.item!.text).toBe(body);
+  });
+  it.each(['an empty body', 'no record'])(
+    'returns a shared row whose detail holds %s for it as unavailable, never the sibling text',
+    async (kind) => {
+      sharedSession(
+        kind === 'an empty body'
+          ? { bodies: { [lowest]: '' } }
+          : { served: (row) => row.anforande_id !== lowest },
+      );
+      const page = success(
+        await runToolContract(riksdagSearchSpeeches, {
+          session: '2024/25',
+          offset: 1,
+          limit: 2,
+          textCount: 2,
+        }),
+      );
+      const [own, sibling] = page.items!;
+      expect(own).toMatchObject({ sourceSpeechId: lowest, textState: 'unavailable' });
+      expect(own).not.toHaveProperty('text');
+      expect(sibling).toMatchObject({ textState: 'included', text: 'Body Other Speaker' });
+      if (kind === 'an empty body') expect(own).not.toHaveProperty('nextTextCall');
+      else {
+        expect(own?.nextTextCall?.args).toEqual(getArgs(lowest));
+        const miss = await followed(own?.nextTextCall);
+        expect(miss).toMatchObject({
+          found: false,
+          speechId: 'HC091-2',
+          guidance: `No record of this speechId carries that sourceSpeechId; retry get mode with sourceSpeechId ${highest}.`,
+        });
+      }
+    },
+  );
+  it('hydrates a member-filtered row from a several-speech detail by its sourceSpeechId', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    const rows = sharedRows(1);
+    initRiksdagService({
+      fetch: async (url) =>
+        String(url).includes('anforandelista')
+          ? Response.json({ anforandelista: { '@antal': '1', anforande: rows[0] } })
+          : sharedDetail(rows, [`<p>${body}</p>`, '<p>Other</p>']),
+    });
+    const page = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        memberId: '0001',
+        textCount: 1,
+      }),
+    );
+    const own = page.items?.[0];
+    expect(own).toMatchObject({ sourceSpeechId: sharedUuids(1).lowest, textState: 'included' });
+    expect(own?.nextTextCall?.args).toEqual({
+      mode: 'get',
+      speechId: 'HC091-1',
+      sourceSpeechId: sharedUuids(1).lowest,
+      textOffset: 8000,
+      revision: own?.textRevision,
+    });
+    const tail = await followed(own?.nextTextCall);
+    expect(own!.text! + tail.item!.text).toBe(body);
+  });
+  it('fails get without sourceSpeechId on a several-speech detail as ambiguous_speech_id on both surfaces', async () => {
+    sharedSession();
+    for (const blank of [undefined, '', '  ']) {
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        ...getArgs(),
+        ...(blank === undefined ? {} : { sourceSpeechId: blank }),
+      });
+      const message = `The source lists 2 distinct speeches under speechId HC091-2; sourceSpeechId selects one: ${lowest}, ${highest}.`;
+      const recovery =
+        'Retry get mode with the same speechId and sourceSpeechId set to one of the values the error lists.';
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message,
+            data: { reason: 'ambiguous_speech_id', retryable: false, recovery: { hint: recovery } },
+          },
+        },
+      });
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      for (const value of [lowest, highest, 'HC091-2', recovery, 'not retryable'])
+        expect(text).toContain(value);
+    }
+  });
+  it('reads one record by sourceSpeechId and answers found: false for one the detail does not carry', async () => {
+    sharedSession();
+    const result = await runToolContract(riksdagSearchSpeeches, getArgs(` ${highest} `));
+    expect(success(result)).toMatchObject({
+      found: true,
+      speechId: 'HC091-2',
+      item: { sourceSpeechId: highest, speaker: 'Other Speaker', text: 'Body Other Speaker' },
+    });
+    expect(z.object(successEnrichment).parse(result.structuredContent).effectiveQuery).toBe(
+      `{"mode":"get","sourceSpeechId":"${highest}","speechId":"HC091-2","textOffset":0}`,
+    );
+    const collapsed = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        mode: 'get',
+        speechId: 'HC091-4',
+        sourceSpeechId: duplicateUuids(4).highest,
+      }),
+    );
+    expect(collapsed).toEqual({
+      mode: 'get',
+      found: false,
+      speechId: 'HC091-4',
+      guidance: `No record of this speechId carries that sourceSpeechId; retry get mode with sourceSpeechId ${duplicateUuids(4).lowest}.`,
+    });
+    expect(
+      success(
+        await runToolContract(riksdagSearchSpeeches, {
+          mode: 'get',
+          speechId: 'HC091-4',
+          sourceSpeechId: duplicateUuids(4).lowest,
+        }),
+      ).item,
+    ).toMatchObject({ sourceSpeechId: duplicateUuids(4).lowest, text: 'Body 4' });
+    const missing = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        mode: 'get',
+        speechId: 'HC091-9',
+        sourceSpeechId: lowest,
+      }),
+    );
+    expect(missing).toMatchObject({
+      found: false,
+      guidance:
+        'Retry riksdag_search_speeches in search mode and copy speechId from a returned item.',
+    });
+  });
 });

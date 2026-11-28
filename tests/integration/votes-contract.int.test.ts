@@ -892,16 +892,17 @@ describe('vote public contracts', () => {
     expect(terminal.enrichment.notices.join(' ')).toContain('beyond');
     expect(network).toHaveBeenCalledTimes(2);
   });
+  // The source cuts a larger vote list to 10,000 rows and reports 10,000.
   it.each(['member', 'point'] as const)(
-    'rejects exact %s saturation before returning a prefix',
+    'rejects exact %s saturation at the 10000-row source cap before returning a prefix',
     async (mode) => {
       const network: typeof fetch =
         mode === 'member'
           ? async () =>
               Response.json({
                 voteringlista: {
-                  '@antal': '50000',
-                  votering: Array.from({ length: 50000 }, (_, i) => ({
+                  '@antal': '10000',
+                  votering: Array.from({ length: 10000 }, (_, i) => ({
                     votering_id: `v${i}`,
                     intressent_id: '0001',
                     rm: '2024/25',
@@ -910,8 +911,8 @@ describe('vote public contracts', () => {
               })
           : reportFetch(() => ({
               voteringlista: {
-                '@antal': '50000',
-                votering: Array.from({ length: 50000 }, (_, i) => ({
+                '@antal': '10000',
+                votering: Array.from({ length: 10000 }, (_, i) => ({
                   votering_id: `v${i}`,
                   intressent_id: '0001',
                   rm: '2024/25',

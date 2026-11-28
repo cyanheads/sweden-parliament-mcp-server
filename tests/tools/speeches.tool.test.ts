@@ -4,6 +4,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { riksdagSearchSpeeches } from '@/mcp-server/tools/definitions/search-speeches.tool.js';
 import { getRiksdagService, initRiksdagService } from '@/services/riksdag/riksdag-service.js';
+import { lowercaseEraRow } from '../services/riksdag/speech-fixtures.js';
 
 interface JsonSchemaNode {
   $defs?: Record<string, JsonSchemaNode>;
@@ -73,6 +74,7 @@ describe('speech input contract', () => {
       { session: '2024/25', speechId: 'HC091-1', textOffset: 0, textLength: 1 },
       ['speechId', 'textOffset', 'textLength'],
     ],
+    [{ session: '2024/25', sourceSpeechId: 'synthetic-uuid-1' }, ['sourceSpeechId']],
   ] as const)('names missing and conflicting mode fields for %j', async (input, fields) => {
     const network = vi.fn<typeof fetch>();
     initRiksdagService({ fetch: network });
@@ -118,6 +120,8 @@ describe('speech input contract', () => {
     { session: '2024/25', speechId: '' },
     { session: '2024/25', textOffset: 0 },
     { session: '2024/25', textLength: 1 },
+    { session: '2024/25', sourceSpeechId: 'synthetic-uuid-1' },
+    { mode: 'get', sourceSpeechId: 'synthetic-uuid-1' },
     { mode: 'get' },
     { mode: 'get', speechId: '  ' },
     { mode: 'get', speechId: 'HC091-1', session: '2024/25' },
@@ -147,6 +151,35 @@ describe('speech input contract', () => {
       expect(network).not.toHaveBeenCalled();
     },
   );
+  it.each(['', '  '])(
+    'reads a blank sourceSpeechId %j as omitted in search mode',
+    async (sourceSpeechId) => {
+      const network = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () =>
+          Response.json({ anforandelista: { '@antal': '0', anforande: [] } }),
+        );
+      initRiksdagService({ fetch: network });
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        sourceSpeechId,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ mode: 'search', totalCount: 0 });
+      expect(JSON.stringify(result.structuredContent)).not.toContain('sourceSpeechId');
+      expect(network).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('declares ambiguous_speech_id as a non-retryable validation failure naming the selector', () => {
+    expect(
+      riksdagSearchSpeeches.errors?.find(({ reason }) => reason === 'ambiguous_speech_id'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      recovery: expect.stringContaining('sourceSpeechId'),
+    });
+    expect(riksdagSearchSpeeches.description).toContain('sourceSpeechId');
+  });
   it.each([
     { session: '2024/25', limit: 0 },
     { session: '2024/25', textCount: -1 },
@@ -234,5 +267,54 @@ describe('speech input contract', () => {
     });
     expect(JSON.stringify(result.content)).toContain(message);
     expect(network).not.toHaveBeenCalled();
+  });
+});
+
+/** The rename table itself is pinned in normalize.test.ts; these cases prove the tool wiring. */
+describe('speech party filters across a rename', () => {
+  afterEach(() => getRiksdagService().dispose());
+  /** One search over `anforande`; the `parti` it sent, its result and its text surface. */
+  async function search(session: string, party: string, anforande: unknown[] = []) {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ anforandelista: { '@antal': String(anforande.length), anforande } }),
+      );
+    initRiksdagService({ fetch: network });
+    const result = await runToolContract(riksdagSearchSpeeches, { session, party, textCount: 0 });
+    expect(result.isError).not.toBe(true);
+    expect(network).toHaveBeenCalledTimes(1);
+    return {
+      parti: new URL(String(network.mock.calls[0]?.[0])).searchParams.get('parti'),
+      structured: result.structuredContent as {
+        candidateCount: number;
+        items: { party?: string }[];
+        notices: string[];
+      },
+      text: result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+    };
+  }
+  it('accepts the historical code FP in any case, sends it as FP and adds no rename notice in 2014/15', async () => {
+    const { parti, structured, text } = await search('2014/15', 'fp', [
+      lowercaseEraRow(1, 'FP', '2014/15'),
+    ]);
+    expect(parti).toBe('FP');
+    expect(structured).toMatchObject({ candidateCount: 1, items: [{ party: 'FP' }] });
+    expect(structured.notices.join('\n')).not.toContain('rename');
+    expect(text).not.toContain('rename');
+  });
+  it('names FP when an L search reaches a session before the rename, on both surfaces', async () => {
+    const { parti, structured, text } = await search('2013/14', 'Liberalerna');
+    expect(parti).toBe('L');
+    const notice = structured.notices.find((entry) => entry.includes('rename'));
+    expect(notice).toBe(
+      "Liberalerna's speeches from before its rename carry the former code FP (Folkpartiet liberalerna), in sessions through 2015/16; repeat the call with party FP for them.",
+    );
+    expect(text).toContain(notice);
+  });
+  it('adds no rename notice to an L search after the rename', async () => {
+    const { structured, text } = await search('2016/17', 'L');
+    expect(structured.notices.join('\n')).not.toContain('rename');
+    expect(text).not.toContain('rename');
   });
 });

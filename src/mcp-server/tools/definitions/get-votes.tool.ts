@@ -13,6 +13,7 @@ import {
   normalizeReport,
   normalizeSession,
   optionalString,
+  partyRenameNotice,
 } from '../../../services/riksdag/normalize.js';
 import {
   effectiveQuery,
@@ -68,7 +69,7 @@ const inputSchema = z.object({
     'Required in member mode: numeric memberId from riksdag_search_members, including leading zeros.',
   ),
   party: optionalText().describe(
-    'Member-mode local party filter; report party groups are always complete.',
+    'Member-mode party filter: code or exact reference label from riksdag_list_reference parties, historical codes such as FP included; report party groups are always complete.',
   ),
   ballots: z
     .boolean()
@@ -240,7 +241,9 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
       reason: 'upstream_schema_invalid',
       code: JsonRpcErrorCode.SerializationError,
       when: 'Payload violates the wire contract.',
-      recovery: 'Retry the same tool later; report repeated failures with the request identifier.',
+      recovery:
+        'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.',
+      retryable: false,
       thrownBy: 'service',
     },
     {
@@ -261,7 +264,7 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
     {
       reason: 'candidate_limit_reached',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The complete main-ballot candidate boundary is reached.',
+      when: 'A member or report-point vote list reached the source’s 10,000-row cap, so it may be cut short.',
       recovery:
         'In member mode, retry riksdag_get_votes with a party filter. A saturated report-point ballot selection has no narrower complete traversal on this source.',
       thrownBy: 'service',
@@ -343,6 +346,8 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
         ...(loaded.upstreamWarnings ? { upstreamWarnings: loaded.upstreamWarnings } : {}),
       });
       if (requestedLimit > 500) enrichment.notices.push('Requested limit was clamped to 500.');
+      const renamed = party && partyRenameNotice(party, { route: 'votes', session });
+      if (renamed) enrichment.notices.push(renamed);
       if (loaded.rows.length === 0)
         enrichment.notices.push(
           report === undefined

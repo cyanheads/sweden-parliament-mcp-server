@@ -1,8 +1,8 @@
 /** @fileoverview Complete speech candidates and exact retrieval-ID detail. @module services/riksdag/speeches */
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { DOMParser, MIME_TYPE, Node, onWarningStopParsing } from '@xmldom/xmldom';
-import { canonicalDocumentId, normalizeSpeechId } from './normalize.js';
+import { canonicalParty, canonicalRecordId, normalizeSpeechId } from './normalize.js';
 import type { RiksdagService } from './riksdag-service.js';
 import { htmlToMarkdown } from './text.js';
 import type { ToolBudget } from './transport.js';
@@ -117,13 +117,18 @@ export const speechSchema = z.object({
   sourceSpeechId: z
     .string()
     .optional()
-    .describe('Source speech UUID, distinct from the retrieval ID.'),
+    .describe(
+      'Source speech UUID, distinct from the retrieval ID; get mode selects with it when several speeches share one speechId.',
+    ),
   protocolDocumentId: z.string().describe('Document ID of the chamber protocol.'),
   session: z.string().optional().describe('Published parliamentary session.'),
   protocolTitle: z.string().optional().describe('Published protocol title.'),
   memberId: z.string().optional().describe('Published member IID, including leading zeros.'),
   speaker: z.string().optional().describe('Published speaker name and title.'),
-  party: z.string().optional().describe('Published party code.'),
+  party: z
+    .string()
+    .optional()
+    .describe('Party code in its riksdag_list_reference spelling; an unlisted code as published.'),
   date: z.string().optional().describe('Published date or date-time with source precision.'),
   heading: z.string().optional().describe('Published debate heading.'),
   subheading: z.string().optional().describe('Published debate subheading.'),
@@ -153,9 +158,9 @@ function identityMismatch(): never {
 /** Joint interpellation debates link several documents in one source `rel_dok_id` list. */
 const RELATED_SEPARATOR = ', ';
 
-/** Canonical document ID, or the source text of an element that is not one: a link never fails a search. */
+/** Canonical record ID, or the source text of an element that is not one: a link never fails a search. */
 function relatedElement(element: string): string {
-  return canonicalDocumentId(element) ?? element;
+  return canonicalRecordId(element) ?? element;
 }
 
 /** Whether any element of a speech's related-document list equals this canonical document ID. */
@@ -191,7 +196,8 @@ function normalize(row: WireSpeech): Speech {
     protocolTitle: row.dok_titel,
     memberId: row.intressent_id,
     speaker: row.talare,
-    party: row.parti,
+    // 1993/94 through 2009/10 publish every code in lowercase; copies then compare canonical codes.
+    party: row.parti === undefined ? undefined : canonicalParty(row.parti),
     date: row.dok_datum,
     heading: row.avsnittsrubrik,
     subheading: row.underrubrik,
@@ -218,34 +224,94 @@ const SHARED_FIELDS = Object.keys(speechSchema.shape).filter(
 );
 
 /**
- * Merges a further copy the source publishes under the same retrieval ID, keeping the lowest source
- * UUID in plain string order (an absent UUID last) so the kept copy, and every revision over it,
- * is independent of row order. Copies that differ in any read field or in their body are rejected.
+ * Whether two copies under one retrieval ID are the same speech: equal in their body and every read
+ * field, except that one copy may leave out the related document the other links.
  */
-function mergeCopy(kept: SpeechCopy, copy: SpeechCopy): SpeechCopy {
-  if (copy.body !== kept.body || SHARED_FIELDS.some((key) => copy.record[key] !== kept.record[key]))
+function sameSpeech(a: SpeechCopy, b: SpeechCopy): boolean {
+  return (
+    a.body === b.body &&
+    SHARED_FIELDS.every(
+      (key) =>
+        a.record[key] === b.record[key] ||
+        (key === 'relatedDocumentId' &&
+          (a.record[key] === undefined || b.record[key] === undefined)),
+    )
+  );
+}
+
+/** Plain string order of source UUIDs, an absent UUID last. */
+function bySourceSpeechId(a: Speech, b: Speech): number {
+  const [left, right] = [a.sourceSpeechId, b.sourceSpeechId];
+  if (left === right) return 0;
+  return left === undefined ? 1 : right === undefined || left < right ? -1 : 1;
+}
+
+/**
+ * The distinct speeches among the copies published under one retrieval ID, by source UUID. A copy
+ * of a kept speech merges into it, keeping the lower UUID and the related document either copy
+ * links, so the result, and every revision over it, is independent of row order. Distinct speeches
+ * each need their own source UUID, the only value that tells them apart. `unlinkedCount` counts the
+ * copies that leave out the related document a merged copy links, in any row order.
+ */
+function distinctSpeeches(copies: SpeechCopy[]): { speeches: SpeechCopy[]; unlinkedCount: number } {
+  const kept: SpeechCopy[] = [];
+  const merged: SpeechCopy[][] = [];
+  for (const copy of copies.toSorted((a, b) => bySourceSpeechId(a.record, b.record))) {
+    const index = kept.findIndex((speech) => sameSpeech(speech, copy));
+    const speech = kept[index];
+    if (speech === undefined) {
+      kept.push(copy);
+      merged.push([copy]);
+      continue;
+    }
+    merged[index]?.push(copy);
+    if (speech.record.relatedDocumentId === undefined && copy.record.relatedDocumentId)
+      kept[index] = {
+        ...speech,
+        record: { ...speech.record, relatedDocumentId: copy.record.relatedDocumentId },
+      };
+  }
+  const sourceIds = new Set(kept.map(({ record }) => record.sourceSpeechId));
+  if (kept.length > 1 && (sourceIds.has(undefined) || sourceIds.size < kept.length))
     throw schemaInvalid('The source returned conflicting records under one speech retrieval ID.');
-  const candidate = copy.record.sourceSpeechId;
-  const current = kept.record.sourceSpeechId;
-  return candidate !== undefined && (current === undefined || candidate < current) ? copy : kept;
+  const unlinkedCount = kept.reduce(
+    (count, { record }, index) =>
+      record.relatedDocumentId === undefined
+        ? count
+        : count +
+          (merged[index] ?? []).filter((copy) => copy.record.relatedDocumentId === undefined)
+            .length,
+    0,
+  );
+  return { speeches: kept, unlinkedCount };
 }
 
 /** Verified narrowing applied before complete candidate acquisition. */
 export interface SpeechFilters {
   memberId?: string;
+  /** A `normalizeCode` result, compared with each row's canonical code. */
   party?: string;
   session: string;
   speechType: 'all' | 'speech';
 }
 
 /**
+ * The most rows `anforandelista` returns for one list, whatever `sz` asks: a larger list arrives
+ * cut to exactly this many with `@antal` equal to it.
+ */
+const SPEECH_LIST_ROW_CAP = 20_000;
+
+/**
  * Validates the raw rows (count and saturation included), then collapses speeches the source lists
- * twice, so every reader of the candidate set sees each retrieval ID once.
+ * twice, so every reader of the candidate set sees each speech once, ordered by retrieval ID and
+ * source UUID. `sharedSpeechIds` holds the retrieval IDs that list several distinct speeches.
+ * `collapsedCount` counts copies identical apart from the source UUID; `unlinkedCount` counts the
+ * copies merged into one that links the related document they leave out.
  */
 function validateList(data: z.output<typeof listSchema>, filters: SpeechFilters) {
   const rows = data.anforandelista.anforande;
-  assertCompleteCount(rows, data.anforandelista['@antal']);
-  const kept = new Map<string, SpeechCopy>();
+  assertCompleteCount(rows, data.anforandelista['@antal'], SPEECH_LIST_ROW_CAP);
+  const copies = new Map<string, SpeechCopy[]>();
   for (const row of rows.map(normalize)) {
     if (
       (row.session !== undefined && row.session !== filters.session) ||
@@ -256,13 +322,30 @@ function validateList(data: z.output<typeof listSchema>, filters: SpeechFilters)
       (filters.speechType === 'speech' && row.reply === true)
     )
       identityMismatch();
-    const prior = kept.get(row.speechId);
-    kept.set(row.speechId, prior ? mergeCopy(prior, { record: row }) : { record: row });
+    const group = copies.get(row.speechId);
+    if (group) group.push({ record: row });
+    else copies.set(row.speechId, [{ record: row }]);
   }
-  const records = Array.from(kept.values(), ({ record }) => record).sort((a, b) =>
-    a.speechId.localeCompare(b.speechId, 'en', { numeric: true }),
+  const records: Speech[] = [];
+  const sharedSpeechIds = new Set<string>();
+  let unlinkedCount = 0;
+  for (const [speechId, group] of copies) {
+    const distinct =
+      group.length > 1 ? distinctSpeeches(group) : { speeches: group, unlinkedCount: 0 };
+    unlinkedCount += distinct.unlinkedCount;
+    if (distinct.speeches.length > 1) sharedSpeechIds.add(speechId);
+    for (const { record } of distinct.speeches) records.push(record);
+  }
+  records.sort(
+    (a, b) =>
+      a.speechId.localeCompare(b.speechId, 'en', { numeric: true }) || bySourceSpeechId(a, b),
   );
-  return { records, collapsedCount: rows.length - records.length };
+  return {
+    records,
+    collapsedCount: rows.length - records.length - unlinkedCount,
+    unlinkedCount,
+    sharedSpeechIds,
+  };
 }
 
 /** Fetches one complete bounded candidate set; ignored remote paging is never attempted. */
@@ -293,31 +376,62 @@ export async function loadSpeechCandidates(
   );
   if (!loaded.found)
     throw schemaInvalid('The speech candidate endpoint did not return its list wrapper.');
-  const { records, collapsedCount } = validateList(loaded.data, filters);
+  const { records, collapsedCount, unlinkedCount, sharedSpeechIds } = validateList(
+    loaded.data,
+    filters,
+  );
   budget.check();
-  return { records, collapsedCount, retrievedAt: loaded.retrievedAt };
+  return {
+    records,
+    collapsedCount,
+    unlinkedCount,
+    sharedSpeechIds,
+    retrievedAt: loaded.retrievedAt,
+  };
 }
 
 /** Every record must be the requested speech; copies collapse under the list's rule, body included. */
-function validateDetail(data: z.output<typeof detailSchema>, speechId: string): SpeechCopy {
-  const copyOf = (row: WireSpeech): SpeechCopy => {
+function validateDetail(data: z.output<typeof detailSchema>, speechId: string): SpeechCopy[] {
+  const copies = data.anforande.map((row): SpeechCopy => {
     const record = normalize(row);
     if (record.speechId !== speechId) identityMismatch();
     return { record, body: row.anforandetext };
-  };
-  const [first, ...rest] = data.anforande;
-  return rest.map(copyOf).reduce(mergeCopy, copyOf(first));
+  });
+  return copies.length > 1 ? distinctSpeeches(copies).speeches : copies;
+}
+
+/** Returns one of a detail's distinct records, or `undefined` when none answers the caller. */
+type SpeechSelector = (records: readonly Speech[]) => Speech | undefined;
+
+/** A detail's selected record and body, or a miss that lists the source UUIDs `select` passed over. */
+export type SpeechDetail =
+  | { found: false; retrievedAt: string; sourceSpeechIds?: string[] }
+  | { found: true; record: Speech; text?: string; recordCount: number; retrievedAt: string };
+
+/** The only record of a detail; several distinct speeches need the caller's source UUID. */
+function soleRecord(records: readonly Speech[], speechId: string): Speech {
+  const [only, ...others] = records;
+  if (only && !others.length) return only;
+  const sourceIds = records.flatMap(({ sourceSpeechId }) => sourceSpeechId ?? []);
+  throw validationError(
+    `The source lists ${records.length} distinct speeches under speechId ${speechId}; sourceSpeechId selects one: ${sourceIds.join(', ')}.`,
+    { reason: 'ambiguous_speech_id', retryable: false },
+    { literals: [speechId, ...sourceIds] },
+  );
 }
 
 /**
- * Resolves only fixed-route retrieval IDs and converts the full published body once. A speech the
- * source publishes twice arrives as doubled XML on this route and collapses like its list rows.
+ * Resolves only fixed-route retrieval IDs and converts the selected record's published body once.
+ * A speech the source publishes twice arrives as doubled XML on this route and collapses like its
+ * list rows; distinct speeches under one retrieval ID stay apart, and `select` picks one, by
+ * default the only one (several fail `ambiguous_speech_id`).
  */
 export async function loadSpeechDetail(
   service: RiksdagService,
   budget: ToolBudget,
   speechId: string,
-) {
+  select?: SpeechSelector,
+): Promise<SpeechDetail> {
   const loaded = await service.loadJson(
     {
       path: `/anforande/${speechId}.json`,
@@ -334,14 +448,24 @@ export async function loadSpeechDetail(
     budget,
   );
   if (!loaded.found) return loaded;
-  const { record, body } = validateDetail(loaded.data, speechId);
+  const copies = validateDetail(loaded.data, speechId);
   budget.check();
-  const text = body === undefined ? undefined : htmlToMarkdown(body);
+  const records = copies.map(({ record }) => record);
+  const selected = select ? select(records) : soleRecord(records, speechId);
+  const copy = copies.find(({ record }) => record === selected);
+  if (!copy)
+    return {
+      found: false,
+      retrievedAt: loaded.retrievedAt,
+      sourceSpeechIds: records.flatMap(({ sourceSpeechId }) => sourceSpeechId ?? []),
+    };
+  const text = copy.body === undefined ? undefined : htmlToMarkdown(copy.body);
   budget.check();
   return {
-    found: true as const,
-    record,
+    found: true,
+    record: copy.record,
     ...(text === undefined ? {} : { text }),
+    recordCount: copies.length,
     retrievedAt: loaded.retrievedAt,
   };
 }

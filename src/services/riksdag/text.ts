@@ -4,7 +4,7 @@
  */
 import { createRequire } from 'node:module';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { NodeHtmlMarkdown } from 'node-html-markdown';
+import { NodeHtmlMarkdown, type TranslatorConfigFactory } from 'node-html-markdown';
 import { contentlessElements } from 'node-html-markdown/dist/config.js';
 import {
   getTrailingWhitespaceInfo,
@@ -31,6 +31,30 @@ class Seed extends HTMLElement {
   }
 }
 
+/**
+ * The converter's `a` translator: a link keeps its URL only when its `href` resolves against the
+ * source origin to an http(s) URL without credentials. An `href` that is empty or a fragment once
+ * trimmed (`#_ftn1`, `#_Toc…`, `#page_9`) names a place in this document, which resolved against
+ * the origin would point at the portal's home page, so it renders its text alone.
+ */
+export const anchorTranslator: TranslatorConfigFactory = ({ node }) => {
+  const href = node.getAttribute('href') ?? '';
+  const target = href.trim();
+  if (!target || target.startsWith('#')) return {};
+  let url: URL;
+  try {
+    // The attribute as written: the URL parser's own whitespace handling decides every other link.
+    url = new URL(href, 'https://data.riksdagen.se');
+  } catch {
+    return {};
+  }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return {};
+  return {
+    prefix: '[',
+    postfix: `](<${url.href.replaceAll('<', '%3C').replaceAll('>', '%3E')}>)`,
+  };
+};
+
 const converter = new NodeHtmlMarkdown(
   {
     ignore: ['script', 'style', 'iframe', 'object', 'embed', 'img'],
@@ -38,21 +62,7 @@ const converter = new NodeHtmlMarkdown(
     useInlineLinks: false,
   },
   {
-    a: ({ node }) => {
-      const href = node.getAttribute('href');
-      if (!href) return {};
-      let url: URL;
-      try {
-        url = new URL(href, 'https://data.riksdagen.se');
-      } catch {
-        return {};
-      }
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return {};
-      return {
-        prefix: '[',
-        postfix: `](<${url.href.replaceAll('<', '%3C').replaceAll('>', '%3E')}>)`,
-      };
-    },
+    a: anchorTranslator,
     [SEED_TAG]: ({ node }) => ({ content: (node as Seed).tail }),
   },
 );

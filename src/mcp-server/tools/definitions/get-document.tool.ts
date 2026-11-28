@@ -10,9 +10,11 @@ import {
   documentReferenceSchema,
   documentReservationSchema,
   documentStakeholderSchema,
+  documentStatusUrl,
   loadDocumentStatus,
 } from '../../../services/riksdag/documents.js';
 import {
+  canonicalDocumentId,
   formatString,
   normalizeDocumentId,
   optionalString,
@@ -223,7 +225,9 @@ export const riksdagGetDocument = tool('riksdag_get_document', {
       reason: 'upstream_schema_invalid',
       code: JsonRpcErrorCode.SerializationError,
       when: 'Payload violates the wire contract.',
-      recovery: 'Retry the same tool later; report repeated failures with the request identifier.',
+      recovery:
+        'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.',
+      retryable: false,
       thrownBy: 'service',
     },
     {
@@ -343,6 +347,19 @@ export const riksdagGetDocument = tool('riksdag_get_document', {
       });
       if (args.sectionOffset > rows.length)
         enrichment.notices.push(`Section ${section} offset is beyond its available entries.`);
+    }
+    const unreadable = [
+      ...new Set(
+        (output.references ?? []).flatMap(({ documentId: id }) =>
+          id !== undefined && canonicalDocumentId(id) === undefined ? [id] : [],
+        ),
+      ),
+    ];
+    if (unreadable.length > 0) {
+      const one = unreadable.length === 1;
+      enrichment.notices.push(
+        `riksdag_get_document does not accept ${unreadable.length} referenced record ${one ? 'ID' : 'IDs'} with a hyphen or underscore suffix; read ${one ? 'it' : 'each'} from its status JSON: ${unreadable.map((id) => `${id} at ${documentStatusUrl(id)}`).join(', ')}.`,
+      );
     }
     output.truncated = output.sectionPages.some((page) => page.hasMore);
     const textSources: (TextPageSource & { section: 'text' | 'source_html' })[] = [];

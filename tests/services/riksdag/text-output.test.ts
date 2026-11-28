@@ -8,6 +8,7 @@ import {
   toolCallSchema,
 } from '@/services/riksdag/output.js';
 import {
+  anchorTranslator,
   assertRevision,
   codePointLength,
   htmlToMarkdown,
@@ -17,7 +18,9 @@ import {
 
 /**
  * The canonical converter as one whole-document `translate`: every revision hashes its output, so
- * `htmlToMarkdown` must return exactly this for every input.
+ * `htmlToMarkdown` must return exactly this for every input. It shares the production `a`
+ * translator, so the link rule is pinned separately below and this comparison checks the bounded
+ * visits around it.
  */
 const reference = new NodeHtmlMarkdown(
   {
@@ -25,23 +28,7 @@ const reference = new NodeHtmlMarkdown(
     maxConsecutiveNewlines: Number.POSITIVE_INFINITY,
     useInlineLinks: false,
   },
-  {
-    a: ({ node }) => {
-      const href = node.getAttribute('href');
-      if (!href) return {};
-      let url: URL;
-      try {
-        url = new URL(href, 'https://data.riksdagen.se');
-      } catch {
-        return {};
-      }
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return {};
-      return {
-        prefix: '[',
-        postfix: `](<${url.href.replaceAll('<', '%3C').replaceAll('>', '%3E')}>)`,
-      };
-    },
-  },
+  { a: anchorTranslator },
 );
 
 /** Block boundaries, converter state carried across them, and parser repairs of unclosed markup. */
@@ -84,6 +71,10 @@ const BOUNDARY_SHAPES: [name: string, html: string][] = [
   [
     'links at block edges',
     '<a href="/dokument/X">l</a><p><a href="https://data.riksdagen.se/a">m</a></p><a>n</a><a href="javascript:x">o</a><a href="/y"></a>',
+  ],
+  [
+    'fragment and blank links at block edges',
+    '<a href="#_Toc1">l</a><p><a href=" #_ftn1 ">[1]</a></p><a href="#">n</a><p>x<a href=" ">o</a></p><a href="#page_2"></a><h2><a href="\t">p</a></h2><a href="">q</a><a href="/#_ftn2">r</a>',
   ],
   [
     'whitespace between blocks',
@@ -172,6 +163,7 @@ describe('whole-document identity', () => {
       'i',
       'em',
       'a href="/d"',
+      'a href=" #f "',
       'h2',
       'ul',
       'ol',
@@ -248,6 +240,41 @@ describe('canonical text and output', () => {
     expect(result).toMatch(/\|\s*Namn\s*\|\s*Antal\s*\|/);
     expect(result).toMatch(/\|\s*A\s*\|\s*0\s*\|/);
     expect(result).not.toMatch(/alert\(1\)|\.x\{|x\.png/);
+  });
+  it.each([
+    ['a bare fragment', '#'],
+    ['a padded footnote fragment', ' #_ftn1 '],
+    ['a table-of-contents fragment', '#_Toc183087346'],
+    ['a page fragment with spaces', '#Beslut vid regeringssammanträde'],
+    ['an empty href', ''],
+    ['a whitespace-only href', ' '],
+    ['a tab and newline href', '\t\n'],
+  ])('renders the link text alone for %s', (_, href) => {
+    const html = `<p>a <a href="${href}">[1]</a> b</p>`;
+    expect(htmlToMarkdown(html)).toBe('a \\[1\\] b');
+    expect(renderExact({ text: htmlToMarkdown(html) })).not.toContain('[source');
+  });
+  it.each([
+    ['a root-relative path', '/dokument/HC01KU1', 'https://data.riksdagen.se/dokument/HC01KU1'],
+    ['a protocol-relative URL', '//example.org/a', 'https://example.org/a'],
+    [
+      'an absolute URL',
+      'https://data.europa.eu/eli/reg/2024/1348/oj',
+      'https://data.europa.eu/eli/reg/2024/1348/oj',
+    ],
+    ['a padded root-relative path', ' /x#y ', 'https://data.riksdagen.se/x#y'],
+    ['a root path with a fragment', '/#_ftn1', 'https://data.riksdagen.se/#_ftn1'],
+  ])('keeps %s as a resolved link', (_, href, url) => {
+    const html = `<p>a <a href="${href}">t</a> b</p>`;
+    expect(htmlToMarkdown(html)).toBe(`a [t](<${url}>) b`);
+    expect(renderExact({ text: htmlToMarkdown(html) })).toContain(`[source 1](<${url}>)`);
+  });
+  it.each([
+    ['a mailto link', 'mailto:a@b.se'],
+    ['a script link', 'javascript:x'],
+    ['a credential-bearing URL', 'https://u:p@x.se/'],
+  ])('keeps rendering the text alone for %s', (_, href) => {
+    expect(htmlToMarkdown(`<p>a <a href="${href}">t</a> b</p>`)).toBe('a t b');
   });
   it('slices Unicode code points and preserves exact revision identity across object key order', async () => {
     expect(codePointLength('A😀å𐐀Z')).toBe(5);

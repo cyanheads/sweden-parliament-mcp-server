@@ -1,6 +1,7 @@
 /** @fileoverview Complete member-register acquisition and sparse assignment normalization. @module services/riksdag/members */
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { canonicalParty } from './normalize.js';
 import type { RiksdagService } from './riksdag-service.js';
 import type { ToolBudget } from './transport.js';
 import {
@@ -82,7 +83,12 @@ export const memberSchema = z
     name: z.string().optional().describe('Published given and family names, when present.'),
     givenName: z.string().optional().describe('Published given name.'),
     familyName: z.string().optional().describe('Published family name.'),
-    party: z.string().optional().describe('Published party code.'),
+    party: z
+      .string()
+      .optional()
+      .describe(
+        'Party code in its riksdag_list_reference spelling; an unlisted code as published.',
+      ),
     constituency: z.string().optional().describe('Published constituency label.'),
     status: z.string().optional().describe('Unmodified source service-status label.'),
     serviceClassification: z
@@ -184,7 +190,7 @@ function metadata(row: z.infer<typeof memberWire>): z.infer<typeof memberSchema>
     name: names.length ? names.join(' ') : undefined,
     givenName: row.tilltalsnamn,
     familyName: row.efternamn,
-    party: row.parti,
+    party: row.parti === undefined ? undefined : canonicalParty(row.parti),
     constituency: row.valkrets,
     status: row.status,
     serviceClassification: classification(row.status),
@@ -233,7 +239,7 @@ function validate(root: Register, filters: MemberFilters): void {
     if (seen.has(identity)) throw schemaInvalid('Member register contains duplicate IIDs.');
     seen.add(identity);
     if (
-      (party !== undefined && row.parti !== party) ||
+      (party !== undefined && (row.parti === undefined || canonicalParty(row.parti) !== party)) ||
       (memberId !== undefined && row.intressent_id !== memberId)
     )
       identityFailure();

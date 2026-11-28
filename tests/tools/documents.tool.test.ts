@@ -1,5 +1,6 @@
 /** @fileoverview Document tool input boundaries and format projections. @module tests/tools/documents.tool */
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { riksdagGetDocument } from '@/mcp-server/tools/definitions/get-document.tool.js';
 import { riksdagSearchDocuments } from '@/mcp-server/tools/definitions/search-documents.tool.js';
@@ -76,6 +77,15 @@ describe('document tool schema emission', () => {
     expect(riksdagGetDocument.errors?.map((entry) => entry.reason)).not.toContain(
       'unknown_section',
     );
+  });
+  it('keeps rejecting the suffixed record IDs document search lists, in the pattern and the schema', () => {
+    const pattern = new RegExp(
+      emitted(riksdagGetDocument.input, 'input').properties?.documentId?.pattern ?? '',
+    );
+    for (const documentId of ['H3C120160205UR-FS', 'GU0L39_5OOQ', 'H4A4170517-1']) {
+      expect(pattern.test(documentId), documentId).toBe(false);
+      expect(riksdagGetDocument.input.safeParse({ documentId }).success, documentId).toBe(false);
+    }
   });
 });
 
@@ -208,5 +218,156 @@ describe('document tool boundaries', () => {
     } finally {
       getRiksdagService().dispose();
     }
+  });
+});
+
+describe('document search ministry filter', () => {
+  /** Runs one search against an empty source page; returns each request's org and the parsed effectiveQuery. */
+  async function search(input: Record<string, unknown>) {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ dokumentlista: { '@traffar': '0' } }));
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract<Parameters<typeof runToolContract>[0]>(
+        riksdagSearchDocuments,
+        input,
+      );
+      expect(result.isError).not.toBe(true);
+      return {
+        orgs: network.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('org')),
+        effectiveQuery: JSON.parse(
+          String((result.structuredContent as { effectiveQuery?: string }).effectiveQuery),
+        ),
+      };
+    } finally {
+      getRiksdagService().dispose();
+    }
+  }
+  it('advertises ministry as one more optional string input', () => {
+    const input = emitted(riksdagSearchDocuments.input, 'input') as JsonSchemaNode & {
+      required?: string[];
+    };
+    expect(Object.keys(input.properties ?? {})).toEqual([
+      'query',
+      'documentType',
+      'session',
+      'committee',
+      'ministry',
+      'party',
+      'memberId',
+      'sort',
+      'offset',
+      'revision',
+      'dateFrom',
+      'dateTo',
+      'page',
+      'pageSize',
+    ]);
+    expect(input.required ?? []).not.toContain('ministry');
+    expect(input.properties?.ministry).toMatchObject({ type: 'string' });
+    expect(input.properties?.ministry).not.toHaveProperty('pattern');
+    const when = riksdagSearchDocuments.errors?.find(
+      ({ reason }) => reason === 'invalid_filter',
+    )?.when;
+    expect(when).toMatch(/ministry with committee/);
+    expect(when).toMatch(/ministry containing \*, \? or a comma/);
+    expect(input.properties?.ministry).toMatchObject({
+      description: expect.stringContaining('cannot contain *, ? or a comma'),
+    });
+  });
+  it('rejects ministry with committee as invalid_filter naming ministry before any request', async () => {
+    const network = vi.fn<typeof fetch>();
+    initRiksdagService({ fetch: network });
+    try {
+      for (const committee of ['JuU', 'not-a-committee'])
+        await expect(
+          riksdagSearchDocuments.handler(
+            riksdagSearchDocuments.input.parse({ committee, ministry: 'Justitiedepartementet' }),
+            createMockContext({ errors: riksdagSearchDocuments.errors }),
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_filter',
+            field: 'ministry',
+            recovery: { hint: expect.stringMatching(/only ministry.*or only committee/) },
+          },
+        });
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      getRiksdagService().dispose();
+    }
+  });
+  it.each(['', '  '])(
+    'treats ministry %j as unset, alone and beside committee',
+    async (ministry) => {
+      const alone = await search({ documentType: 'prop', ministry });
+      expect(alone.orgs).toEqual([null]);
+      expect(alone.effectiveQuery).not.toHaveProperty('ministry');
+      const beside = await search({ documentType: 'bet', committee: 'juu', ministry });
+      expect(beside.orgs).toEqual(['JuU']);
+      expect(beside.effectiveQuery).toMatchObject({ committee: 'JuU' });
+      expect(beside.effectiveQuery).not.toHaveProperty('ministry');
+    },
+  );
+  it('passes ministry through trimmed and otherwise unchanged as org', async () => {
+    for (const [ministry, org] of [
+      [' ju-dep ', 'ju-dep'],
+      ['Klimat- och näringslivsdepartementet', 'Klimat- och näringslivsdepartementet'],
+      ['JU', 'JU'],
+    ] as const) {
+      const result = await search({ documentType: 'prop', ministry });
+      expect(result.orgs).toEqual([org]);
+      expect(result.effectiveQuery).toMatchObject({ ministry: org });
+    }
+  });
+});
+
+/** The code table itself is pinned in normalize.test.ts; these cases prove the tool wiring. */
+describe('document search party codes the source files under another code', () => {
+  /** One first page of `pageSize` 1 over a 20-hit result; what it sent and both surfaces. */
+  async function search(party: string) {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ dokumentlista: { '@traffar': '20', dokument: [{ dok_id: 'HC02123' }] } }),
+      );
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract<Parameters<typeof runToolContract>[0]>(
+        riksdagSearchDocuments,
+        { documentType: 'mot', session: '2005/06', party, pageSize: 1 },
+      );
+      expect(result.isError).not.toBe(true);
+      const structured = result.structuredContent as {
+        effectiveQuery: string;
+        nextCall?: { args: Record<string, unknown> };
+        notices: string[];
+      };
+      return {
+        parti: network.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('parti')),
+        effectiveParty: JSON.parse(structured.effectiveQuery).party,
+        nextParty: structured.nextCall?.args.party,
+        notices: structured.notices,
+        text: result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      };
+    } finally {
+      getRiksdagService().dispose();
+    }
+  }
+  it('sends FP as L, shows L in effectiveQuery and nextCall, and says so on both surfaces', async () => {
+    const result = await search('fp');
+    expect(result).toMatchObject({ parti: ['L'], effectiveParty: 'L', nextParty: 'L' });
+    const notice =
+      "Document search files the documents of party FP (Folkpartiet liberalerna) under its successor L (Liberalerna), so the search sent party L; L also covers the party's documents from after the rename.";
+    expect(result.notices).toContain(notice);
+    expect(result.text).toContain(notice);
+  });
+  it('sends NYD as given, without a notice', async () => {
+    const result = await search('NYD');
+    expect(result).toMatchObject({ parti: ['NYD'], effectiveParty: 'NYD', nextParty: 'NYD' });
+    expect(result.notices.join('\n')).not.toContain('sent party');
+    expect(result.text).not.toContain('sent party');
   });
 });

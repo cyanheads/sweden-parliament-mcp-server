@@ -90,6 +90,11 @@ export function speechXml(records: Record<string, string>[]) {
     .join('');
 }
 
+/** The answer a duplicated speech's detail route serves: that XML under a JSON content type. */
+export function doubledXmlResponse(xml: string): Response {
+  return new Response(xml, { headers: { 'content-type': 'application/json; charset=utf-8' } });
+}
+
 /**
  * Related-document links shaped like the 2024/25 session: a report debate linked in the source's
  * mixed case (16 speeches on HC01FöU1), an interpellation debate (9 on HC10698) and a joint
@@ -112,6 +117,39 @@ export function relatedSpeechRows() {
       ...speechRow(index + 1),
       ...(relDokId === undefined ? {} : { rel_dok_id: relDokId }),
     }));
+}
+
+/**
+ * A session-list row shaped like the 1993/94–2009/10 captures, which publish every party code in
+ * lowercase (`s`, `fp`, `kds`, `nyd`), also inside `talare`, with an uppercase-letter UUID and an
+ * empty `rel_dok_id`. Speaker and member IID are synthetic.
+ */
+export function lowercaseEraRow(number: number, parti: string, session = '2005/06') {
+  const protocol = session === '1993/94' ? 'GH09124' : 'GT09144';
+  return {
+    dok_hangar_id: '2347893',
+    dok_id: protocol,
+    dok_titel: `Riksdagens protokoll ${session}:124 Lördagen den 11 juni`,
+    dok_rm: session,
+    dok_nummer: '124',
+    dok_datum: '1994-06-11',
+    avsnittsrubrik: 'Avslutning',
+    underrubrik: '',
+    kammaraktivitet: 'ceremoni',
+    anforande_id: `6E88C874-BD1A-494F-9CEA-${String(number).padStart(12, '0')}`,
+    anforande_nummer: String(number),
+    talare: `SYNTHETIC SPEAKER ${number} (${parti})`,
+    parti,
+    anforandetext: '',
+    intressent_id: String(number).padStart(4, '0'),
+    rel_dok_id: '',
+    replik: 'N',
+    systemdatum: '2010-01-01 00:00:00',
+    systemnyckel: String(101600 + number),
+    anforande_url_xml: `https://data.riksdagen.se/anforande/${protocol}-${number}`,
+    anforande_url_html: `https://data.riksdagen.se/anforande/${protocol}-${number}/html`,
+    protokoll_url_www: `https://www.riksdagen.se/sv/dokument-och-lagar/dokument/protokoll/protokoll_${protocol}/#anf${number}`,
+  };
 }
 
 /** A complete synthetic candidate response, optionally using singleton wire shape. */

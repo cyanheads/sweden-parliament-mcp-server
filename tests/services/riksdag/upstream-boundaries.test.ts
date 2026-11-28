@@ -4,6 +4,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { riksdagGetDocument } from '@/mcp-server/tools/definitions/get-document.tool.js';
+import { riksdagGetMember } from '@/mcp-server/tools/definitions/get-member.tool.js';
+import { riksdagGetVotes } from '@/mcp-server/tools/definitions/get-votes.tool.js';
+import { riksdagSearchDocuments } from '@/mcp-server/tools/definitions/search-documents.tool.js';
+import { riksdagSearchMembers } from '@/mcp-server/tools/definitions/search-members.tool.js';
+import { riksdagSearchSpeeches } from '@/mcp-server/tools/definitions/search-speeches.tool.js';
 import {
   loadDocumentStatus,
   resolveReport,
@@ -16,6 +21,9 @@ import {
 } from '@/services/riksdag/riksdag-service.js';
 import { createToolBudget } from '@/services/riksdag/transport.js';
 import { collectionOf } from '@/services/riksdag/wire.js';
+
+const SCHEMA_INVALID_RECOVERY =
+  'Retrying the identical call helps only if the source served a cut or temporary response; otherwise change the selection and report the request identifier.';
 
 describe('upstream normalization boundaries', () => {
   it('materializes an omitted collection child as an empty array', () => {
@@ -118,7 +126,7 @@ describe('upstream normalization boundaries', () => {
         .object({
           error: z.object({
             code: z.number(),
-            data: z.object({ reason: z.string(), recovery: z.object({ hint: z.string() }) }),
+            data: z.looseObject({ reason: z.string(), recovery: z.object({ hint: z.string() }) }),
           }),
         })
         .parse(result.structuredContent).error;
@@ -127,9 +135,8 @@ describe('upstream normalization boundaries', () => {
         code: JsonRpcErrorCode.SerializationError,
         data: { reason: 'upstream_schema_invalid' },
       });
-      expect(error.data.recovery.hint).toBe(
-        'Retry the same tool later; report repeated failures with the request identifier.',
-      );
+      expect(error.data.recovery.hint).toBe(SCHEMA_INVALID_RECOVERY);
+      expect(error.data).toMatchObject({ retryable: false });
       const text = result.content
         .filter((block) => block.type === 'text')
         .map((block) => block.text)
@@ -140,5 +147,17 @@ describe('upstream normalization boundaries', () => {
     } finally {
       getRiksdagService().dispose();
     }
+  });
+
+  it.each([
+    riksdagSearchDocuments,
+    riksdagGetDocument,
+    riksdagSearchSpeeches,
+    riksdagGetVotes,
+    riksdagSearchMembers,
+    riksdagGetMember,
+  ])('$name declares the source-schema recovery as not retryable', (definition) => {
+    const entry = definition.errors?.find(({ reason }) => reason === 'upstream_schema_invalid');
+    expect(entry).toMatchObject({ recovery: SCHEMA_INVALID_RECOVERY, retryable: false });
   });
 });
