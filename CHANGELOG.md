@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-11-28
+
+Party filters accept ten historical codes and lowercase party codes are canonicalized, speeches that share one speechId no longer fail a session, record IDs with a hyphen or underscore suffix no longer fail document search pages, and document search gains a ministry filter.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-23 · 🛡️ Security
 
 riksdag_search_members gains committee rosters and a family-name prefix, report-mode votes carry chamberStatus and decisionDate, page ceilings rise to 200 documents and 100 speeches, and searches no longer fail on duplicated speeches or mixed document rows.

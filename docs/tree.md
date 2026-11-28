@@ -1,6 +1,6 @@
 # sweden-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-11-23 16:25:27
+Generated on: 2026-11-28 17:13:50
 
 ```text
 sweden-parliament-mcp-server/
@@ -176,6 +176,7 @@ sweden-parliament-mcp-server/
 │   │   ├── documents-contract.int.test.ts
 │   │   ├── members-contract.int.test.ts
 │   │   ├── reference-contract.int.test.ts
+│   │   ├── speech-detail-cache.int.test.ts
 │   │   ├── speeches-contract.int.test.ts
 │   │   ├── unicode-documents.int.test.ts
 │   │   ├── vote-summary-parity.int.test.ts
@@ -191,6 +192,7 @@ sweden-parliament-mcp-server/
 │   │       ├── continuation-fixtures.ts
 │   │       ├── document-evolution.test.ts
 │   │       ├── document-fixtures.ts
+│   │       ├── document-ids.test.ts
 │   │       ├── documents.test.ts
 │   │       ├── member-fixtures.ts
 │   │       ├── members.test.ts
@@ -200,6 +202,7 @@ sweden-parliament-mcp-server/
 │   │       ├── pagination-timing.test.ts
 │   │       ├── pagination.test.ts
 │   │       ├── point-ballots.test.ts
+│   │       ├── shared-speech-fixtures.ts
 │   │       ├── speech-fixtures.ts
 │   │       ├── speeches.test.ts
 │   │       ├── text-output.test.ts
