@@ -518,13 +518,20 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     };
     const tokens = heading ? normalizeTokens(heading) : [];
     const loaded = await loadSpeechCandidates(service, budget, filters);
-    const revision = await revisionOf(loaded.records);
+    const { revision, isSharedSpeechId } = loaded;
     assertRevision(optionalString(input.revision), revision);
-    const rows = loaded.records.filter(
-      (row) =>
-        (!heading || matchesAllTokens(`${row.heading ?? ''} ${row.subheading ?? ''}`, tokens)) &&
-        (filters.relatedDocumentId === undefined || linksDocument(row, filters.relatedDocumentId)),
-    );
+    const page: Readonly<Speech>[] = [];
+    const sharedIds = new Set<string>();
+    let totalCount = 0;
+    for (const row of loaded.records) {
+      if (heading && !matchesAllTokens(`${row.heading ?? ''} ${row.subheading ?? ''}`, tokens))
+        continue;
+      if (filters.relatedDocumentId !== undefined && !linksDocument(row, filters.relatedDocumentId))
+        continue;
+      if (isSharedSpeechId(row.speechId)) sharedIds.add(row.speechId);
+      if (totalCount >= filters.offset && page.length < filters.limit) page.push(row);
+      totalCount++;
+    }
     const enrichment: SuccessEnrichment = {
       effectiveQuery: effectiveQuery(filters),
       source: 'Source: The Swedish Parliament',
@@ -548,15 +555,11 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       enrichment.notices.push(
         `Merged ${loaded.unlinkedCount} duplicate source ${loaded.unlinkedCount === 1 ? 'row that leaves' : 'rows that leave'} out the related document another copy of the same speech links; each speech is counted and listed once, keeping that relatedDocumentId.`,
       );
-    const shared = loaded.sharedSpeechIds;
-    const sharedIds = [
-      ...new Set(rows.filter((row) => shared.has(row.speechId)).map((row) => row.speechId)),
-    ];
-    if (sharedIds.length)
+    if (sharedIds.size)
       enrichment.notices.push(
-        `${sharedIds.length} ${sharedIds.length === 1 ? 'speechId names' : 'speechIds each name'} several distinct source speeches: ${sharedIds.join(', ')}. Each speech is its own item, counted in candidateCount and totalCount and ordered by sourceSpeechId; get mode reads one with its speechId and sourceSpeechId.`,
+        `${sharedIds.size} ${sharedIds.size === 1 ? 'speechId names' : 'speechIds each name'} several distinct source speeches: ${[...sharedIds].join(', ')}. Each speech is its own item, counted in candidateCount and totalCount and ordered by sourceSpeechId; get mode reads one with its speechId and sourceSpeechId.`,
       );
-    if (!rows.length)
+    if (!totalCount)
       enrichment.notices.push(
         filters.relatedDocumentId === undefined
           ? 'No speeches matched these session and heading filters. Remove headingContains to browse the session, check memberId with riksdag_search_members, or check speech types with riksdag_list_reference.'
@@ -564,20 +567,20 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       );
     budget.check();
     const items: Item[] = [];
-    for (const [index, row] of rows.slice(filters.offset, filters.offset + filters.limit).entries())
+    for (const [index, row] of page.entries())
       items.push(
         index < filters.textCount
-          ? await hydrated(service, row, shared.has(row.speechId), enrichment, budget)
-          : deferredItem(row, shared.has(row.speechId)),
+          ? await hydrated(service, row, isSharedSpeechId(row.speechId), enrichment, budget)
+          : deferredItem(row, isSharedSpeechId(row.speechId)),
       );
-    const hasMore = filters.offset + items.length < rows.length;
+    const hasMore = filters.offset + items.length < totalCount;
     budget.check();
     ctx.enrich(enrichment);
     return {
       mode: 'search' as const,
       items,
       candidateCount: loaded.records.length,
-      totalCount: rows.length,
+      totalCount,
       returnedCount: items.length,
       offset: filters.offset,
       requestedLimit: input.limit ?? 5,

@@ -4,6 +4,7 @@
  */
 import type { z } from '@cyanheads/mcp-ts-core';
 import { PublicResponseCache } from './cache.js';
+import type { PreparedSpeechList } from './speeches.js';
 import {
   type JsonLoadResult,
   type JsonLoadSpec,
@@ -37,7 +38,7 @@ type CacheAwareLoad<T> =
 /** One application instance owns the public cache and shared upstream permits. */
 export class RiksdagService {
   readonly #transport: RiksdagTransport;
-  readonly #cache = new PublicResponseCache();
+  readonly #cache = new PublicResponseCache<PreparedSpeechList>();
 
   constructor(options: RiksdagServiceOptions = {}) {
     this.#transport = new RiksdagTransport(options.fetch ?? globalThis.fetch);
@@ -52,6 +53,27 @@ export class RiksdagService {
     return loaded.found
       ? { found: true, data: loaded.data, retrievedAt: loaded.retrievedAt }
       : loaded;
+  }
+
+  /** Prepares and retains only the immutable speech list and its revision on a cache miss. */
+  async loadPreparedSpeechList<S extends z.ZodType>(
+    spec: Omit<JsonLoadSpec<S>, 'cacheable'>,
+    budget: ToolBudget,
+    prepare: (data: z.output<S>) => Promise<{ data: PreparedSpeechList; sizeBytes: number }>,
+  ): Promise<JsonLoadResult<PreparedSpeechList>> {
+    budget.check();
+    const url = this.#transport.url(spec.path, spec.query);
+    const key = url.href;
+    const cached = this.#cache.getPrepared(key);
+    if (cached) return { found: true, ...cached };
+
+    const result = await this.#transport.load(url, spec, budget);
+    budget.check();
+    if (!result.found) return result;
+    const { data, sizeBytes } = await prepare(result.data);
+    budget.check();
+    this.#cache.setPrepared(key, data, sizeBytes + 2 * key.length, result.retrievedAt, spec.ttlMs);
+    return { found: true, data, retrievedAt: result.retrievedAt };
   }
 
   /**

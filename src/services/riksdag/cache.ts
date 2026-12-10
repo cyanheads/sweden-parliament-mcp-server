@@ -1,15 +1,18 @@
 /**
- * @fileoverview Process-local byte-bounded LRU for validated public JSON and strings derived from it.
+ * @fileoverview Process-local byte-bounded LRU for validated public responses.
  * @module services/riksdag/cache
  */
-interface Entry {
+interface WireValue {
   /** One string derived from `serialized`, living and dying with this entry. */
   derived?: string;
+  serialized: string;
+}
+
+interface Entry<T> {
   expiresAt: number;
   retrievedAt: string;
-  serialized: string;
-  /** UTF-8 bytes of `serialized` plus `derived`. */
   sizeBytes: number;
+  value: WireValue | { prepared: T };
 }
 
 const MAX_ENTRIES = 64;
@@ -17,13 +20,28 @@ const MAX_BYTES = 32 * 1024 * 1024;
 const encoder = new TextEncoder();
 const utf8Bytes = (value: string) => encoder.encode(value).byteLength;
 
-/** Stores only serialized successes and derived strings so callers cannot mutate cached values. */
-export class PublicResponseCache {
-  readonly #entries = new Map<string, Entry>();
+/** Shares its entry and byte bounds across serialized successes and immutable prepared values. */
+export class PublicResponseCache<T = never> {
+  readonly #entries = new Map<string, Entry<T>>();
   #sizeBytes = 0;
 
   /** Returns a serialized validated success, with its memo when one exists, and refreshes its LRU position. */
   get(key: string): { serialized: string; retrievedAt: string; derived?: string } | undefined {
+    const entry = this.#get(key);
+    return entry && 'serialized' in entry.value
+      ? { ...entry.value, retrievedAt: entry.retrievedAt }
+      : undefined;
+  }
+
+  /** Returns a prepared snapshot without decoding wire data. */
+  getPrepared(key: string): { data: T; retrievedAt: string } | undefined {
+    const entry = this.#get(key);
+    return entry && 'prepared' in entry.value
+      ? { data: entry.value.prepared, retrievedAt: entry.retrievedAt }
+      : undefined;
+  }
+
+  #get(key: string): Entry<T> | undefined {
     const entry = this.#entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= Date.now()) {
@@ -32,21 +50,33 @@ export class PublicResponseCache {
     }
     this.#entries.delete(key);
     this.#entries.set(key, entry);
-    return {
-      serialized: entry.serialized,
-      retrievedAt: entry.retrievedAt,
-      ...(entry.derived === undefined ? {} : { derived: entry.derived }),
-    };
+    return entry;
   }
 
   /** Oversized entries are omitted; eviction never serves stale data. */
   set(key: string, serialized: string, retrievedAt: string, ttlMs: number): void {
+    this.#set(key, { serialized }, utf8Bytes(serialized), retrievedAt, ttlMs);
+  }
+
+  /** Stores the complete immutable snapshot using the endpoint's retained size estimate. */
+  setPrepared(key: string, data: T, sizeBytes: number, retrievedAt: string, ttlMs: number): void {
+    const prior = this.#entries.get(key);
+    if (prior && prior.expiresAt > Date.now() && prior.retrievedAt > retrievedAt) return;
+    this.#set(key, { prepared: data }, sizeBytes, retrievedAt, ttlMs);
+  }
+
+  #set(
+    key: string,
+    value: Entry<T>['value'],
+    sizeBytes: number,
+    retrievedAt: string,
+    ttlMs: number,
+  ): void {
     const prior = this.#entries.get(key);
     if (prior) this.#delete(key, prior);
-    const sizeBytes = utf8Bytes(serialized);
     if (sizeBytes > MAX_BYTES) return;
     this.#makeRoom(sizeBytes, 1);
-    this.#entries.set(key, { serialized, retrievedAt, expiresAt: Date.now() + ttlMs, sizeBytes });
+    this.#entries.set(key, { value, retrievedAt, expiresAt: Date.now() + ttlMs, sizeBytes });
     this.#sizeBytes += sizeBytes;
   }
 
@@ -59,15 +89,16 @@ export class PublicResponseCache {
     const entry = this.#entries.get(key);
     if (
       !entry ||
-      entry.serialized !== serialized ||
-      entry.derived !== undefined ||
+      !('serialized' in entry.value) ||
+      entry.value.serialized !== serialized ||
+      entry.value.derived !== undefined ||
       entry.expiresAt <= Date.now()
     )
       return;
     const sizeBytes = utf8Bytes(derived);
     if (entry.sizeBytes + sizeBytes > MAX_BYTES) return;
     this.#makeRoom(sizeBytes, 0, key);
-    entry.derived = derived;
+    entry.value.derived = derived;
     entry.sizeBytes += sizeBytes;
     this.#sizeBytes += sizeBytes;
   }
@@ -87,7 +118,7 @@ export class PublicResponseCache {
     }
   }
 
-  #delete(key: string, entry: Entry): void {
+  #delete(key: string, entry: Entry<T>): void {
     this.#entries.delete(key);
     this.#sizeBytes -= entry.sizeBytes;
   }

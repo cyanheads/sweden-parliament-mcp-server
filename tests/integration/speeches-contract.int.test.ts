@@ -441,6 +441,7 @@ describe('speech public contract', () => {
       limit: 1,
     });
     const first = success(firstResult);
+    expect(first.revision).toBe('bfb7af99819af8e0988177b4244ae7b2ee08a35ed7e83b8d652029f670f642d2');
     const secondResult = await runToolContract(riksdagSearchSpeeches, {
       session: '2024/25',
       textCount: 1,
@@ -451,6 +452,18 @@ describe('speech public contract', () => {
     expect(z.object(successEnrichment).parse(secondResult.structuredContent).retrievedAt).toBe(
       z.object(successEnrichment).parse(firstResult.structuredContent).retrievedAt,
     );
+    for (const filters of [{ headingContains: 'not-present' }, { offset: 100 }]) {
+      const empty = success(
+        await runToolContract(riksdagSearchSpeeches, {
+          session: '2024/25',
+          revision: first.revision,
+          textCount: 0,
+          ...filters,
+        }),
+      );
+      expect(empty).toMatchObject({ items: [], candidateCount: 2, revision: first.revision });
+      expect(empty.totalCount).toBe('offset' in filters ? 2 : 0);
+    }
     fixture.anforandelista.anforande[0]!.avsnittsrubrik = 'Changed';
     await vi.advanceTimersByTimeAsync(120001);
     const changed = await runToolContract(riksdagSearchSpeeches, first.nextCall!.args);
@@ -460,6 +473,187 @@ describe('speech public contract', () => {
         error: { code: JsonRpcErrorCode.Conflict, data: { reason: 'revision_changed' } },
       },
     });
+    expect(changed.content).toContainEqual(
+      expect.objectContaining({
+        text: expect.stringContaining('Restart the same tool without revision'),
+      }),
+    );
+  });
+  it('prepares a source list only once across pages and different local filters', async () => {
+    const wire = JSON.stringify(speechList(3));
+    const network = vi.fn<typeof fetch>(async () => new Response(wire));
+    initRiksdagService({ fetch: network });
+    const parse = vi.spyOn(JSON, 'parse');
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      const first = success(
+        await runToolContract(riksdagSearchSpeeches, {
+          session: '2024/25',
+          textCount: 0,
+          limit: 1,
+        }),
+      );
+      const second = success(await runToolContract(riksdagSearchSpeeches, first.nextCall!.args));
+      expect(
+        success(await runToolContract(riksdagSearchSpeeches, second.nextCall!.args)).items,
+      ).toMatchObject([{ speechId: 'HC091-3' }]);
+      expect(
+        success(
+          await runToolContract(riksdagSearchSpeeches, {
+            ...first.nextCall!.args,
+            relatedDocumentId: 'HC1047',
+            offset: 0,
+          }),
+        ),
+      ).toMatchObject({ items: [], revision: first.revision });
+      expect(network).toHaveBeenCalledTimes(1);
+      expect([
+        parse.mock.calls.filter(([text]) => text === wire).length,
+        digest.mock.calls.length,
+      ]).toEqual([1, 1]);
+    } finally {
+      parse.mockRestore();
+      digest.mockRestore();
+    }
+  });
+  it('does not let a cancelled preparation publish or block another search of the same list', async () => {
+    const caller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<ArrayBuffer>();
+    const digest = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(() => {
+      started.resolve();
+      return held.promise;
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(speechList(1)));
+    initRiksdagService({ fetch });
+    const args = { session: '2024/25', textCount: 0 };
+    const pending = runToolContract(riksdagSearchSpeeches, args, {
+      context: { signal: caller.signal },
+    });
+    try {
+      await started.promise;
+      const concurrent = success(await runToolContract(riksdagSearchSpeeches, args));
+      caller.abort();
+      held.resolve(new ArrayBuffer(32));
+      const cancelled = await pending;
+      expect(cancelled).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: JsonRpcErrorCode.RequestCancelled } },
+      });
+      expect(cancelled.content).toContainEqual(
+        expect.objectContaining({
+          text: expect.stringMatching(/cancelled/i),
+        }),
+      );
+      const warm = success(
+        await runToolContract(riksdagSearchSpeeches, { ...args, revision: concurrent.revision }),
+      );
+      expect(warm.revision).toBe(concurrent.revision);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(digest).toHaveBeenCalledTimes(2);
+    } finally {
+      held.resolve(new ArrayBuffer(32));
+      await pending;
+      digest.mockRestore();
+    }
+  });
+  it('reports a capped source even when the local filter would produce no matches', async () => {
+    const capped = speechList(1);
+    capped.anforandelista['@antal'] = '20000';
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(capped));
+    initRiksdagService({ fetch });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        headingContains: 'not-present',
+        textCount: 0,
+      });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { data: { reason: 'candidate_limit_reached' } } },
+      });
+      expect(result.content).toContainEqual(
+        expect.objectContaining({
+          text: expect.stringContaining('memberId, party or speechType'),
+        }),
+      );
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('omits speech office titles while retaining sparse and published party codes', async () => {
+    const labels = [
+      'TALMANNEN',
+      'FÖRSTE VICE TALMANNEN',
+      'Andre vice talmannen',
+      'TREDJE VICE TALMANNEN',
+      'ÅLDERSPRESIDENTEN',
+      'TJÄNSTGÖRANDE ÅLDERSPRESIDENTEN',
+      'HANS MAJESTÄT KONUNGEN',
+      '',
+      '-',
+      'fp',
+      'Unknown',
+      'S',
+    ];
+    const rows = labels.map((party, index) => ({
+      ...speechRow(index + 1),
+      parti: party,
+      talare: party === 'S' ? 'Ålderspresident (S)' : party,
+    }));
+    initRiksdagService({
+      fetch: async (url) => {
+        if (String(url).includes('/anforandelista/'))
+          return Response.json({
+            anforandelista: { '@antal': String(rows.length), anforande: rows },
+          });
+        return Response.json({ anforande: { ...rows[0], anforandetext: '<p>Body</p>' } });
+      },
+    });
+    const search = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        textCount: 1,
+        limit: 20,
+      }),
+    );
+    expect(search.items?.map(({ party }) => party)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      '-',
+      'FP',
+      'Unknown',
+      'S',
+    ]);
+    expect(search.items?.slice(0, 7).map(({ speaker }) => speaker)).toEqual(labels.slice(0, 7));
+    expect(search.items?.[0]).toMatchObject({ text: 'Body', textState: 'included' });
+    const detail = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        mode: 'get',
+        speechId: 'HC091-1',
+      }),
+    );
+    expect(detail.item?.party).toBeUndefined();
+    expect(detail.item?.speaker).toBe('TALMANNEN');
+    const contradicted = await runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      party: 'S',
+      textCount: 0,
+    });
+    expect(contradicted).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'upstream_identity_mismatch' } } },
+    });
+    expect(contradicted.content).toContainEqual(
+      expect.objectContaining({
+        text: expect.stringContaining('contradicts the requested identity'),
+      }),
+    );
   });
   it.each([100, 101])(
     'clamps limit %i and textCount at 5 while hydrating sequentially',

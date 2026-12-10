@@ -86,6 +86,42 @@ async function loadList(antal: string, anforande: unknown[]) {
 }
 
 describe('speech endpoint contracts', () => {
+  it('returns frozen cached rows and isolates distinct upstream queries', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      const { searchParams } = new URL(String(url));
+      const row = {
+        ...speechRow(),
+        dok_rm: searchParams.get('rm'),
+        intressent_id: searchParams.get('iid') ?? '0001',
+        parti: searchParams.get('parti') ?? 'S',
+        replik: searchParams.has('anftyp') ? 'N' : 'Y',
+      };
+      return Response.json({ anforandelista: { '@antal': '1', anforande: row } });
+    });
+    const service = new RiksdagService({ fetch });
+    using budget = createToolBudget();
+    try {
+      const first = await loadSpeechCandidates(service, budget, filters);
+      expect(Object.isFrozen(first.records)).toBe(true);
+      expect(Object.isFrozen(first.records[0])).toBe(true);
+      expect(Reflect.set(first.records[0]!, 'speaker', 'Mutated')).toBe(false);
+      for (const adjustment of [
+        { session: '2023/24' },
+        { memberId: '0021' },
+        { party: 'M' },
+        { speechType: 'speech' },
+      ] as const) {
+        const changed = await loadSpeechCandidates(service, budget, { ...filters, ...adjustment });
+        expect(changed.revision).not.toBe(first.revision);
+      }
+      const warm = await loadSpeechCandidates(service, budget, filters);
+      expect(warm.records).toBe(first.records);
+      expect(warm.records[0]?.speaker).toBe('Synthetic Speaker');
+      expect(fetch).toHaveBeenCalledTimes(5);
+    } finally {
+      service.dispose();
+    }
+  });
   it('treats only zero-byte successful detail as an uncached miss', async () => {
     const network = vi.fn<typeof fetch>().mockImplementation(async () => new Response(''));
     const service = new RiksdagService({ fetch: network });
@@ -282,7 +318,11 @@ describe('speech endpoint contracts', () => {
       ['HC091-4', duplicateUuids(4).lowest],
     ]);
     expect(inOrder?.collapsedCount).toBe(2);
-    expect(reversed).toEqual({ ...inOrder, retrievedAt: reversed?.retrievedAt });
+    expect(reversed).toEqual({
+      ...inOrder,
+      retrievedAt: reversed?.retrievedAt,
+      isSharedSpeechId: expect.any(Function),
+    });
   });
   it('checks @antal and the 20000-row cap against raw rows before collapsing', async () => {
     const rows = [speechRow(1), ...duplicatedRows(2)];
@@ -333,14 +373,14 @@ describe('speech endpoint contracts', () => {
       const linkedCopy = key === 'relatedDocumentId' && change === 'is absent from one copy';
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
-          const { records, collapsedCount, unlinkedCount, sharedSpeechIds } =
+          const { records, collapsedCount, unlinkedCount, isSharedSpeechId } =
             await loadSpeechCandidates(service, budget, filters);
           const { lowest, highest } = duplicateUuids(1);
           expect(records.map((record) => record.sourceSpeechId)).toEqual(
             linkedCopy ? [lowest] : [lowest, highest],
           );
-          expect([collapsedCount, unlinkedCount, [...sharedSpeechIds]]).toEqual(
-            linkedCopy ? [0, 1, []] : [0, 0, ['HC091-1']],
+          expect([collapsedCount, unlinkedCount, isSharedSpeechId('HC091-1')]).toEqual(
+            linkedCopy ? [0, 1, false] : [0, 0, true],
           );
           if (linkedCopy) expect(records[0]?.relatedDocumentId).toBe('HC01KU1');
           else expect(records[0]?.[key]).not.toEqual(records[1]?.[key]);
@@ -366,8 +406,16 @@ describe('speech endpoint contracts', () => {
       ['HC091-3', 'synthetic-uuid-3', 'Synthetic Speaker'],
     ]);
     expect(inOrder?.collapsedCount).toBe(0);
-    expect(inOrder?.sharedSpeechIds).toEqual(new Set(['HC091-2']));
-    expect(reversed).toEqual({ ...inOrder, retrievedAt: reversed?.retrievedAt });
+    expect(
+      inOrder?.records
+        .filter(({ speechId }) => inOrder.isSharedSpeechId(speechId))
+        .map(({ speechId }) => speechId),
+    ).toEqual(['HC091-2', 'HC091-2']);
+    expect(reversed).toEqual({
+      ...inOrder,
+      retrievedAt: reversed?.retrievedAt,
+      isSharedSpeechId: expect.any(Function),
+    });
   });
   it('collapses an identical copy beside a distinct speech under one speechId in any row order', async () => {
     const [own, other] = sharedRows(2);
@@ -384,7 +432,11 @@ describe('speech endpoint contracts', () => {
         sharedUuids(2).highest,
       ]);
       expect(result.collapsedCount).toBe(1);
-      expect(result).toEqual({ ...results[0], retrievedAt: result.retrievedAt });
+      expect(result).toEqual({
+        ...results[0],
+        retrievedAt: result.retrievedAt,
+        isSharedSpeechId: expect.any(Function),
+      });
     }
   });
   it.each([false, true])(
@@ -404,7 +456,8 @@ describe('speech endpoint contracts', () => {
           { speechId: 'HC091-2', relatedDocumentId: undefined },
         ],
       });
-      expect(result.sharedSpeechIds.size).toBe(0);
+      expect(result.isSharedSpeechId('HC091-1')).toBe(false);
+      expect(result.isSharedSpeechId('HC091-2')).toBe(false);
     },
   );
   it.each([

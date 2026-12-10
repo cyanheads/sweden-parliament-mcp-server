@@ -40,6 +40,33 @@ describe('public response cache', () => {
     expect(cache.get('first')).toBeUndefined();
     expect(cache.get('second')).toBeDefined();
   });
+  it('charges prepared snapshots against the same byte and entry bounds as wire values', () => {
+    const cache = new PublicResponseCache<{ readonly revision: string }>();
+    const prepared = Object.freeze({ revision: 'first' });
+    const maxBytes = 32 * 1024 * 1024;
+    cache.set('wire', '{}', 'source', 120000);
+    cache.setPrepared('oversize', prepared, maxBytes + 1, 'source', 120000);
+    expect(cache.getPrepared('oversize')).toBeUndefined();
+    expect(cache.get('wire')).toBeDefined();
+    cache.setPrepared('full', prepared, maxBytes, 'source', 120000);
+    expect(cache.get('wire')).toBeUndefined();
+    expect(cache.getPrepared('full')?.data).toBe(prepared);
+    for (let index = 0; index < 63; index++) cache.set(String(index), '{}', 'source', 120000);
+    expect(cache.getPrepared('full')).toBeUndefined();
+    cache.setPrepared('new', prepared, 1024, 'source', 120000);
+    cache.set('last', '{}', 'source', 120000);
+    expect(cache.get('0')).toBeUndefined();
+    expect(cache.getPrepared('new')?.data).toBe(prepared);
+  });
+  it('expires prepared entries and does not replace newer source data when preparation races', () => {
+    vi.useFakeTimers();
+    const cache = new PublicResponseCache<string>();
+    cache.setPrepared('list', 'new', 100, '2026-12-10T12:00:02Z', 120000);
+    cache.setPrepared('list', 'old', 100, '2026-12-10T12:00:01Z', 120000);
+    expect(cache.getPrepared('list')).toEqual({ data: 'new', retrievedAt: '2026-12-10T12:00:02Z' });
+    vi.advanceTimersByTime(120000);
+    expect(cache.getPrepared('list')).toBeUndefined();
+  });
 });
 describe('derived memo beside a cached response', () => {
   const MiB = 1024 * 1024;

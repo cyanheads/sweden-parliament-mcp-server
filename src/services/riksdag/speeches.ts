@@ -4,7 +4,7 @@ import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-c
 import { DOMParser, MIME_TYPE, Node, onWarningStopParsing } from '@xmldom/xmldom';
 import { canonicalParty, canonicalRecordId, normalizeSpeechId } from './normalize.js';
 import type { RiksdagService } from './riksdag-service.js';
-import { htmlToMarkdown } from './text.js';
+import { htmlToMarkdown, revisionOf } from './text.js';
 import type { ToolBudget } from './transport.js';
 import {
   assertCompleteCount,
@@ -128,7 +128,9 @@ export const speechSchema = z.object({
   party: z
     .string()
     .optional()
-    .describe('Party code in its riksdag_list_reference spelling; an unlisted code as published.'),
+    .describe(
+      'Party code in its riksdag_list_reference spelling or the published unlisted value. Omitted when the source supplies an office title in place of a party.',
+    ),
   date: z.string().optional().describe('Published date or date-time with source precision.'),
   heading: z.string().optional().describe('Published debate heading.'),
   subheading: z.string().optional().describe('Published debate subheading.'),
@@ -146,6 +148,22 @@ export const speechSchema = z.object({
 });
 /** Normalized speech metadata without text hydration. */
 export type Speech = z.infer<typeof speechSchema>;
+
+const OFFICE_TITLES: ReadonlySet<string> = new Set([
+  'TALMANNEN',
+  'FÖRSTE VICE TALMANNEN',
+  'ANDRE VICE TALMANNEN',
+  'TREDJE VICE TALMANNEN',
+  'ÅLDERSPRESIDENTEN',
+  'TJÄNSTGÖRANDE ÅLDERSPRESIDENTEN',
+  'HANS MAJESTÄT KONUNGEN',
+]);
+
+/** Apply after identity checks and duplicate comparison have used the original canonical party. */
+function omitOfficeParty(record: Speech): void {
+  if (record.party !== undefined && OFFICE_TITLES.has(record.party.toUpperCase()))
+    delete record.party;
+}
 
 function identityMismatch(): never {
   throw new McpError(
@@ -348,13 +366,53 @@ function validateList(data: z.output<typeof listSchema>, filters: SpeechFilters)
   };
 }
 
+/** Immutable, ordered candidate set and the digest used by all its local pages. */
+export interface PreparedSpeechList {
+  readonly collapsedCount: number;
+  readonly isSharedSpeechId: (id: string) => boolean;
+  readonly records: readonly Readonly<Speech>[];
+  readonly revision: string;
+  readonly unlinkedCount: number;
+}
+
+/** Estimate retained memory for string payloads, including UTF-16, headers and alignment. */
+const retainedStringBytes = (value: string) => 40 + 2 * value.length;
+
+async function prepareList(wire: z.output<typeof listSchema>, filters: SpeechFilters) {
+  // Cloning detaches strings from the large parsed response, whose JSON can back sliced strings.
+  const { records, collapsedCount, unlinkedCount, sharedSpeechIds } = structuredClone(
+    validateList(wire, filters),
+  );
+  // Include the array, snapshot, cache metadata and set, even when there are no rows.
+  let sizeBytes = 1024;
+  for (const record of records) {
+    omitOfficeParty(record);
+    Object.freeze(record);
+    // Object header and array slot, plus storage for each own property and string.
+    sizeBytes += 48;
+    for (const value of Object.values(record))
+      sizeBytes += 16 + (typeof value === 'string' ? retainedStringBytes(value) : 0);
+  }
+  for (const id of sharedSpeechIds) sizeBytes += 48 + retainedStringBytes(id);
+
+  const revision = await revisionOf(records);
+  const data: PreparedSpeechList = Object.freeze({
+    records: Object.freeze(records),
+    collapsedCount,
+    unlinkedCount,
+    revision,
+    isSharedSpeechId: sharedSpeechIds.has.bind(sharedSpeechIds),
+  });
+  return { data, sizeBytes: sizeBytes + retainedStringBytes(revision) };
+}
+
 /** Fetches one complete bounded candidate set; ignored remote paging is never attempted. */
 export async function loadSpeechCandidates(
   service: RiksdagService,
   budget: ToolBudget,
   filters: SpeechFilters,
 ) {
-  const loaded = await service.loadJson(
+  const loaded = await service.loadPreparedSpeechList(
     {
       path: '/anforandelista/',
       query: {
@@ -367,27 +425,13 @@ export async function loadSpeechCandidates(
       },
       schema: listSchema,
       ttlMs: 120000,
-      cacheable: (data) => {
-        validateList(data, filters);
-        return true;
-      },
     },
     budget,
+    (data) => prepareList(data, filters),
   );
   if (!loaded.found)
     throw schemaInvalid('The speech candidate endpoint did not return its list wrapper.');
-  const { records, collapsedCount, unlinkedCount, sharedSpeechIds } = validateList(
-    loaded.data,
-    filters,
-  );
-  budget.check();
-  return {
-    records,
-    collapsedCount,
-    unlinkedCount,
-    sharedSpeechIds,
-    retrievedAt: loaded.retrievedAt,
-  };
+  return { ...loaded.data, retrievedAt: loaded.retrievedAt };
 }
 
 /** Every record must be the requested speech; copies collapse under the list's rule, body included. */
@@ -461,6 +505,7 @@ export async function loadSpeechDetail(
     };
   const text = copy.body === undefined ? undefined : htmlToMarkdown(copy.body);
   budget.check();
+  omitOfficeParty(copy.record);
   return {
     found: true,
     record: copy.record,
