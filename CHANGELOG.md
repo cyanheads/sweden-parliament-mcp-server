@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-12-10
+
+Speech searches reuse prepared results, and vote and member records follow consistent identifiers and service classifications.
+
 ## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-11-28
 
 Party filters accept ten historical codes and lowercase party codes are canonicalized, speeches that share one speechId no longer fail a session, record IDs with a hyphen or underscore suffix no longer fail document search pages, and document search gains a ministry filter.
