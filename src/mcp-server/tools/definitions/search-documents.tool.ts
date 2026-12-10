@@ -36,7 +36,9 @@ const argsSchema = z.object({
   documentType: z
     .string()
     .optional()
-    .describe('Document type code or exact reference label, including sfs.'),
+    .describe(
+      'Document type code or exact reference label. sfst and Svensk författningssamling search consolidated SFS statutes.',
+    ),
   session: formatString('session', { blank: true })
     .optional()
     .describe('Parliamentary session; omit to search all sessions.'),
@@ -206,9 +208,10 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
     const documentParty = party
       ? documentSearchParty(normalizeCode(party, 'parties', 'party'))
       : undefined;
+    const documentType = dt ? normalizeCode(dt, 'document_types', 'documentType') : undefined;
     const filters: DocumentSearchFilters = {
       ...(query ? { query } : {}),
-      ...(dt ? { documentType: normalizeCode(dt, 'document_types', 'documentType') } : {}),
+      ...(documentType ? { documentType: documentType === 'sfst' ? 'sfs' : documentType } : {}),
       ...(session ? { session: normalizeSession(session) } : {}),
       ...(committee ? { committee: normalizeCode(committee, 'committees', 'committee') } : {}),
       ...(ministry ? { ministry } : {}),
@@ -244,6 +247,10 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
     };
     if (input.pageSize > 200) enrichment.notices.push('Requested pageSize was clamped to 200.');
     if (documentParty?.notice) enrichment.notices.push(documentParty.notice);
+    if (documentType === 'sfst')
+      enrichment.notices.push(
+        'sfst is the published subtype of SFS statutes. The search used documentType sfs.',
+      );
     if (skippedMemberRows > 0)
       enrichment.notices.push(
         `Skipped ${skippedMemberRows} member-profile ${skippedMemberRows === 1 ? 'row' : 'rows'} the source returned among these documents; offset indexes documents only, and totalCount still counts the skipped rows. Find members with riksdag_search_members.`,

@@ -122,7 +122,9 @@ export function normalizeCode(
     uniqueCode(
       rows.filter(
         (row) =>
-          (topic !== 'document_types' || row.subtype === '') &&
+          // The catalog lists sfst as a top-level type with the SFS label, but document
+          // search publishes it as a subtype. Its code still resolves in the first lookup.
+          (topic !== 'document_types' || (row.subtype === '' && row.code !== 'sfst')) &&
           [row.labelSv, row.labelEn].some(
             (label) => label !== undefined && exactKey(label) === key,
           ),

@@ -1361,19 +1361,31 @@ describe('SFS N-series identifiers', () => {
     organ: 'Socialdepartementet',
     datum: '2026-10-15 00:00:00',
   };
-  it('returns an N-series row among the newest SFS search rows', async () => {
+  it.each([
+    ['sfs', 'SFS', false],
+    [' SfSt ', 'sfs', true],
+    ['Svensk författningssamling', 'SFS', false],
+  ] as const)('returns consolidated SFS rows for %s', async (documentType, echoed, mapsSubtype) => {
+    const requestedTypes: (string | null)[] = [];
     initRiksdagService({
-      fetch: async () =>
-        Response.json({
+      fetch: async (url) => {
+        requestedTypes.push(new URL(String(url)).searchParams.get('doktyp'));
+        return Response.json({
           dokumentlista: {
             '@traffar': '2',
             '@sida': '1',
             dokument: [{ ...nSeries, dok_id: 'sfs-2026-1865', beteckning: '2026:1865' }, nSeries],
           },
-        }),
+        });
+      },
     });
-    const result = await runToolContract(riksdagSearchDocuments, { documentType: 'sfs' });
-    assertSuccess(result);
+    const result = await runToolContract(riksdagSearchDocuments, { documentType });
+    expect(requestedTypes).toEqual(['sfs']);
+    const enrichment = assertSuccess(result);
+    expect(JSON.parse(enrichment.effectiveQuery).documentType).toBe(echoed);
+    expect(enrichment.notices.some((notice) => /sfst.*subtype.*sfs/i.test(notice))).toBe(
+      mapsSubtype,
+    );
     const page = riksdagSearchDocuments.output.parse(result.structuredContent);
     expect(domainText(result)).toEqual(page);
     expect(page.items).toMatchObject([
