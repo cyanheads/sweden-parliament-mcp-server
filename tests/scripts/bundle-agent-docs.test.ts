@@ -1,6 +1,6 @@
 /** @fileoverview Bundle pruning preserves runtime skill modules while removing agent instructions. @module tests/scripts/bundle-agent-docs */
 import { describe, expect, it } from 'vitest';
-import { filterAgentDocEntries } from '../../scripts/clean-mcpb.js';
+import { filterAgentDocEntries, filterTestSuiteEntries } from '../../scripts/clean-mcpb.js';
 
 const { AGENT_DOC_ENTRY, checkBundleEntries } = await import(
   new URL('../../scripts/lint-packaging.ts', import.meta.url).href
@@ -34,5 +34,27 @@ describe('bundle agent-document pruning', () => {
     );
     expect(checkBundleEntries(runtime, 'bundle.mcpb')).toEqual([]);
     expect(checkBundleEntries(instructions, 'bundle.mcpb')).toHaveLength(1);
+  });
+});
+
+describe('bundle dependency test-suite pruning', () => {
+  const suites = [
+    'node_modules/library/test/fixture.js',
+    'node_modules/@scope/dependency/__tests__/fixture.mjs',
+    'node_modules/library/node_modules/@scope/dependency/tests/fixture.json',
+    'node_modules/library/dist/nested/check.spec.cjs',
+    'node_modules/@scope/library/dist/check.test.tsx',
+  ];
+  const runtime = [
+    'node_modules/library/dist/tests/index.js',
+    'node_modules/tests/index.js',
+    'node_modules/library/dist/nested/check.test.json',
+    'skills/published/SKILL.md',
+  ];
+
+  it('prunes package-root suites and dependency test scripts while keeping runtime files', () => {
+    expect(filterTestSuiteEntries([...suites, ...runtime])).toEqual(suites);
+    expect(checkBundleEntries(runtime, 'bundle.mcpb')).toEqual([]);
+    expect(checkBundleEntries(suites, 'bundle.mcpb')).toHaveLength(1);
   });
 });
