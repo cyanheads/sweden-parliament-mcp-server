@@ -4,7 +4,7 @@ description: Identifier chains and gates for the riksdag_* tools over Swedish Ri
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -23,7 +23,7 @@ Riksdagen's open data, keyless: parliamentary documents (motions, government bil
 | Member IID | `0473783431010` | riksdag_search_members; `memberId` on speech rows, main-vote rows and document `stakeholders` | riksdag_get_member; the member filters of the speech, vote and document tools |
 | Speech ID | `HC0938-114`: protocol document ID plus speech number | riksdag_search_speeches rows | riksdag_search_speeches get mode |
 | `sourceSpeechId` | UUID | speech rows | riksdag_search_speeches get mode beside `speechId`; required when several distinct speeches share one `speechId` (a search notice names those IDs) |
-| `voteId`, `sourceRecordId` | UUIDs | rows | no tool; provenance only |
+| `voteId`, `sourceRecordId` | UUIDs | rows | neither is a tool input. Join a decision to its ballots by `voteId` and keep separate `avser` groups when a point shares the ID |
 
 ## Gates
 
@@ -42,7 +42,7 @@ Riksdagen's open data, keyless: parliamentary documents (motions, government bil
 
 ## Workflows
 
-**Proposal to decision.** riksdag_search_documents (motion `mot` or bill `prop`) → riksdag_get_document `references` → the `behandlas_i` report → its `decisions`, to find the point whose proposal names the motion → riksdag_get_votes report mode with that report and point. The report's `activities` date each step. riksdag_get_votes report mode returns `chamberStatus` (`Beslutat` once decided) and `decisionDate`; for a report the chamber has not decided it adds a notice naming the planned date, and its points carry the committee's proposals, not decisions. `Behandling` is the chamber's consideration and `Beslut` the decision, and they can fall on different days (2024/25:UU6 was debated 2024-11-27 and decided 2024-11-28). A `Behandling` date does not mean a debate took place: 2024/25:UbU18 has one but no `protokolldebatt` reference and no speeches.
+**Proposal to decision.** riksdag_search_documents (motion `mot` or bill `prop`) → riksdag_get_document `references` → the `behandlas_i` report → its `decisions`, to find the point whose proposal names the motion → riksdag_get_votes report mode with that report and point. The report's `activities` date each step. riksdag_get_votes report mode returns `chamberStatus` (`Beslutat` once decided) and `decisionDate`; when the source schedules a chamber decision, the notice gives the planned date if available. Until the decision, published points describe committee proposals. If there are zero published points, read the report’s activities and text before drawing a conclusion. `Behandling` is the chamber's consideration and `Beslut` the decision, and they can fall on different days (2024/25:UU6 was debated 2024-11-27 and decided 2024-11-28). A `Behandling` date does not mean a debate took place: 2024/25:UbU18 has one but no `protokolldebatt` reference and no speeches.
 
 **Member X on report Y.** riksdag_search_members → IID → riksdag_get_votes member mode with the session, the IID and the report designation (add the point to narrow further). The vote rows also carry the report's document ID. For what the member said, run riksdag_search_speeches with the session, the IID and the report title as `headingContains`. `relatedDocumentId` alone misses resumed debates.
 
