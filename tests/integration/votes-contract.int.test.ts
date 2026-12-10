@@ -119,7 +119,7 @@ describe('vote public contracts', () => {
     );
     expect(domain.votes).toEqual([
       {
-        voteId: 'sparse-vote',
+        voteId: 'SPARSE-VOTE',
         memberId: '0001',
         session: '2024/25',
         vote: 'Annan publicerad röst',
@@ -722,6 +722,31 @@ describe('vote public contracts', () => {
   );
   const undecidedNotice =
     "The chamber has not decided report KU1; its decision is listed as planned for 2026-11-25 00:00:00. The points carry the committee's proposals, not chamber decisions.";
+  it('keeps chamber status sparse for a historic report with a published point but no decision activity', async () => {
+    const report = voteReport(1);
+    report.dokumentstatus.dokument.rm = '2001/02';
+    report.dokumentstatus.dokutskottsforslag.utskottsforslag[0]!.rm = '2001/02';
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (url) =>
+        String(url).includes('/dokumentstatus/')
+          ? Response.json(report)
+          : Response.json({ voteringlista: { '@antal': '0' } }),
+      );
+    initRiksdagService({ fetch: network });
+    const { domain, enrichment } = success(
+      await runToolContract(riksdagGetVotes, {
+        mode: 'report',
+        session: '2001/02',
+        documentId: 'HC01KU1',
+      }),
+    );
+    expect(domain).toMatchObject({ found: true, pointTotalCount: 1 });
+    expect(domain).not.toHaveProperty('chamberStatus');
+    expect(domain).not.toHaveProperty('decisionDate');
+    expect(enrichment.notices.join(' ')).not.toMatch(/not decided|no published points/i);
+    expect(network).toHaveBeenCalledTimes(2);
+  });
   it('carries the chamber status and decision date of a decided report on both surfaces', async () => {
     const network = vi
       .fn<typeof fetch>()
@@ -861,6 +886,108 @@ describe('vote public contracts', () => {
       hasMore: false,
     });
   });
+  it.each([
+    { status: {}, date: undefined },
+    {
+      status: { aktivitet: [{ kod: 'UBE', namn: 'Beredning', status: 'planerat' }] },
+      date: undefined,
+    },
+    { status: UNDECIDED_STATUS, date: '2026-11-25 00:00:00' },
+  ])('explains a found report without published points ($date)', async ({ status, date }) => {
+    const network = vi.fn<typeof fetch>().mockImplementation(reportFetch(undefined, 0, status));
+    initRiksdagService({ fetch: network });
+    const { domain, enrichment } = success(
+      await runToolContract(riksdagGetVotes, {
+        mode: 'report',
+        session: '2024/25',
+        documentId: 'HC01KU1',
+      }),
+    );
+    expect(domain).toMatchObject({ found: true, points: [], pointTotalCount: 0 });
+    expect(domain).not.toHaveProperty('chamberStatus');
+    expect(domain).not.toHaveProperty('decisionDate');
+    const notices = enrichment.notices.join(' ');
+    expect(notices).toContain('no published points');
+    expect(notices).toContain('riksdag_get_document');
+    expect(notices).toContain('sections ["activities", "text"]');
+    expect(notices).not.toContain("points carry the committee's proposals");
+    if (date) expect(notices).toContain(date);
+    else expect(notices).not.toContain('has not decided');
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+  it('uses one canonical vote identity on document decisions and paged report and member ballots', async () => {
+    const report = voteReport(3);
+    const url = 'http://data.riksdagen.se/votering/AB123?format=xml#row';
+    const canonicalUrl = 'https://data.riksdagen.se/votering/AB123?format=xml#row';
+    Object.assign(report.dokumentstatus.dokutskottsforslag.utskottsforslag[0]!, {
+      beslutstyp: 'röstning',
+      votering_id: 'ab123',
+      votering_url_xml: url,
+    });
+    Object.assign(report.dokumentstatus.dokutskottsforslag.utskottsforslag[1]!, {
+      votering_id: '',
+      votering_url_xml: url,
+    });
+    Object.assign(report.dokumentstatus.dokutskottsforslag.utskottsforslag[2]!, {
+      votering_id: 'z0123',
+    });
+    const row = { ...memberVoteRows(1)[0]!, votering_id: 'aB123', votering_url_xml: url };
+    const rows = [
+      row,
+      { ...row, avser: 'sakfrågan', votering_url_xml: 'http://example.test/votering/AB123' },
+    ];
+    initRiksdagService({
+      fetch: async (request) =>
+        new URL(String(request)).pathname.includes('/dokumentstatus/')
+          ? Response.json(report)
+          : Response.json({ voteringlista: { '@antal': '2', votering: rows } }),
+    });
+    const document = await runToolContract(riksdagGetDocument, {
+      documentId: 'HC01KU1',
+      sections: ['decisions'],
+    });
+    expect(document.isError).not.toBe(true);
+    const decisions = riksdagGetDocument.output.parse(document.structuredContent).decisions!;
+    expect(decisions[0]).toMatchObject({ voteId: 'AB123', sourceUrl: canonicalUrl });
+    expect(decisions[1]).toMatchObject({ sourceUrl: canonicalUrl });
+    expect(decisions[1]).not.toHaveProperty('voteId');
+    expect(decisions[2]).toMatchObject({ voteId: 'Z0123' });
+    expect(decisions[2]).not.toHaveProperty('sourceUrl');
+    expect(JSON.stringify(document.content)).toContain(canonicalUrl);
+    expect(JSON.stringify(document.content)).toContain('AB123');
+    const first = success(
+      await runToolContract(riksdagGetVotes, {
+        mode: 'report',
+        session: '2024/25',
+        documentId: 'HC01KU1',
+        point: 1,
+        ballots: true,
+        limit: 1,
+      }),
+    ).domain;
+    expect(first.points?.[0]?.decision).toMatchObject({ voteId: 'AB123', sourceUrl: canonicalUrl });
+    expect(first.votes).toMatchObject([
+      { voteId: 'AB123', sourceUrl: canonicalUrl, avser: 'motivering' },
+    ]);
+    const second = success(
+      await runToolContract(
+        riksdagGetVotes,
+        continuationArgs(riksdagGetVotes, first.ballotPage?.nextCall),
+      ),
+    ).domain;
+    expect(second.votes).toMatchObject([
+      { voteId: 'AB123', sourceUrl: 'http://example.test/votering/AB123', avser: 'sakfrågan' },
+    ]);
+    expect(second.ballotPage?.hasMore).toBe(false);
+    const member = success(
+      await runToolContract(riksdagGetVotes, {
+        mode: 'member',
+        session: '2024/25',
+        memberId: '0001',
+      }),
+    ).domain;
+    expect(member.votes?.map(({ voteId }) => voteId)).toEqual(['AB123', 'AB123']);
+  });
   it('selects one known point and provides terminal pages beyond the point catalog', async () => {
     const network = vi.fn<typeof fetch>().mockImplementation(reportFetch());
     initRiksdagService({ fetch: network });
@@ -983,7 +1110,7 @@ describe('vote public contracts', () => {
       }
       // One shared timestamp and report: rows follow their points, which run opposite to voteId.
       expect(ids).toEqual(
-        Array.from({ length: 505 }, (_, i) => `vote-${String(505 - i).padStart(4, '0')}`),
+        Array.from({ length: 505 }, (_, i) => `VOTE-${String(505 - i).padStart(4, '0')}`),
       );
       expect(network).toHaveBeenCalledTimes(1);
     },
@@ -1241,6 +1368,26 @@ describe('vote public contracts', () => {
       'The row offset is beyond the filtered result; this is an empty terminal page.',
     );
   });
+  it.each([{}, { report: 'KU9', point: 1 }])(
+    'names an active party filter on an empty member selection (%j)',
+    async (filter) => {
+      initRiksdagService({
+        fetch: async () => Response.json({ voteringlista: { '@antal': '0' } }),
+      });
+      const { domain, enrichment } = success(
+        await runToolContract(riksdagGetVotes, {
+          ...memberReport,
+          ...filter,
+          party: 'M',
+        }),
+      );
+      expect(domain).toMatchObject({ found: true, totalCount: 0, votes: [] });
+      expect(enrichment.notices.join(' ')).toContain('party');
+      expect(enrichment.notices.join(' ')).toContain(
+        'does not establish absence or an acclamation decision',
+      );
+    },
+  );
   it('traverses a filtered member report with report and party kept in continuation', async () => {
     const network = memberReportNetwork();
     initRiksdagService({ fetch: network });
@@ -1397,7 +1544,7 @@ describe('vote public contracts', () => {
       candidateCount: 2,
       totalCount: 1,
       returnedCount: 1,
-      votes: [{ voteId: 'vote-0001' }],
+      votes: [{ voteId: 'VOTE-0001' }],
       hasMore: false,
     });
   });

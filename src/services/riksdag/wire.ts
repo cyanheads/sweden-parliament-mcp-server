@@ -54,8 +54,8 @@ export function parseSourceIdentity<T>(value: string, parse: (value: string) => 
   }
 }
 
-/** Converts source-relative links only; these links are never fetch destinations. */
-export function sourceUrl(value: string): string {
+/** Resolves source-relative links and upgrades Riksdagen vote links; links are never fetched. */
+export function sourceUrl(value: string, kind?: 'vote'): string {
   let url: URL;
   try {
     url = new URL(value, 'https://data.riksdagen.se');
@@ -66,6 +66,7 @@ export function sourceUrl(value: string): string {
     throw schemaInvalid('The source supplied an unsupported link protocol.');
   if (url.username || url.password)
     throw schemaInvalid('The source supplied a credential-bearing link.');
+  if (kind === 'vote' && url.host === 'data.riksdagen.se') url.protocol = 'https:';
   return url.href;
 }
 

@@ -272,12 +272,46 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
     const sourceEmptyExplained =
       !candidates.length &&
       (filters.committee !== undefined || filters.familyNamePrefix !== undefined || !!renamed);
-    if (!rows.length && !sourceEmptyExplained)
-      enrichment.notices.push(
-        !candidates.length && filters.party !== undefined
-          ? `The source returned no ${filters.register}-register records under party ${filters.party}; riksdag_list_reference with topic parties explains where each historical code occurs.`
-          : 'No register entries matched these local filters. Retry riksdag_search_members with sitting all or fewer name tokens; use riksdag_list_reference for party and constituency codes.',
-      );
+    if (!rows.length) {
+      if (candidates.length) {
+        const relax = [
+          ...(filters.sitting === 'all' ? [] : ['set sitting: "all"']),
+          ...(tokens.length < 2 ? [] : ['use fewer name tokens']),
+          ...(filters.constituency === undefined ? [] : ['remove constituency']),
+        ];
+        enrichment.notices.push(
+          `No register entries matched these local filters.${relax.length ? ` To widen the search, ${relax.join(' or ')}.` : ''}`,
+        );
+      } else if (!sourceEmptyExplained) {
+        enrichment.notices.push(
+          filters.party === undefined
+            ? `The source returned no ${filters.register}-register records for this selection.`
+            : `The source returned no ${filters.register}-register records under party ${filters.party}; riksdag_list_reference with topic parties explains where each historical code occurs.`,
+        );
+      }
+      if (name !== undefined && filters.register === 'service') {
+        const historical = [
+          'set register: "all"',
+          ...(filters.committee === undefined
+            ? []
+            : ['omit committee, which selects current holders']),
+          ...(filters.sitting === 'all'
+            ? []
+            : ['set sitting: "all" to include all service statuses']),
+        ];
+        const otherFilters = [
+          ...(filters.party === undefined ? [] : ['party']),
+          ...(filters.constituency === undefined ? [] : ['constituency']),
+        ];
+        enrichment.notices.push(
+          `To look for former members, ${historical.join('; ')}. If you know the start of the published family name, you can narrow the source request with familyNamePrefix.`,
+        );
+        if (otherFilters.length)
+          enrichment.notices.push(
+            `Remove ${otherFilters.join(' and ')} to check whether those filters excluded the member.`,
+          );
+      }
+    }
     budget.check();
     const items = rows.slice(filters.offset, filters.offset + filters.limit);
     const hasMore = filters.offset + items.length < rows.length;

@@ -176,7 +176,7 @@ describe('vote mode contracts', () => {
         point: 1,
       });
       expect(result.isError).not.toBe(true);
-      expect(result.structuredContent).toMatchObject({ totalCount: 1, votes: [{ voteId: 'v1' }] });
+      expect(result.structuredContent).toMatchObject({ totalCount: 1, votes: [{ voteId: 'V1' }] });
       expect(network).toHaveBeenCalledTimes(1);
     } finally {
       getRiksdagService().dispose();

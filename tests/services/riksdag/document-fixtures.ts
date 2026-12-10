@@ -99,6 +99,6 @@ export function convertedReport(documentId = 'HC01KU1', body?: string) {
   return fixture;
 }
 
-/** The record revision of `convertedReport()`, recorded before its conversions were memoized. */
+/** The record revision of `convertedReport()` with canonical vote IDs. */
 export const convertedReportRevision =
-  'b4bf9f656013410872f1072fe7ed4f2bd9f904c4395d2a4d47cab99f2de86a64';
+  '65958957bcc75c52f26815d42942ea294443fdb36879725ad882303b97989da1';

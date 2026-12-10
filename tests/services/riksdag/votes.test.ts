@@ -53,10 +53,10 @@ describe('main vote endpoints', () => {
       expect(result).toMatchObject({ candidateCount: 4, upstreamWarnings: ['Källvarning'] });
       // One shared timestamp and report, so rows order by point.
       expect(result.rows.map((row) => row.voteId)).toEqual([
-        'vote-0004',
-        'vote-0003',
-        'vote-0002',
-        'vote-0001',
+        'VOTE-0004',
+        'VOTE-0003',
+        'VOTE-0002',
+        'VOTE-0001',
       ]);
       expect(result.rows[0]).toMatchObject({
         memberId: '0001',
@@ -95,7 +95,9 @@ describe('main vote endpoints', () => {
     try {
       const result = await loadMemberVotes(service, '2024/25', '0001', undefined, budget);
       expect(Object.fromEntries(result.rows.map((row) => [row.voteId, row.documentId]))).toEqual(
-        Object.fromEntries(rows.map((row, i) => [row.votering_id, published[i]![1]])),
+        Object.fromEntries(
+          published.map(([, documentId], i) => [`VOTE-000${published.length - i}`, documentId]),
+        ),
       );
     } finally {
       service.dispose();

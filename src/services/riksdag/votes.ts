@@ -277,7 +277,7 @@ function memberRows(
   }
   return root.votering
     .map((row) => ({
-      voteId: row.votering_id,
+      voteId: row.votering_id.toUpperCase(),
       memberId: row.intressent_id,
       session: sourceSession(row.rm),
       report: row.beteckning,
@@ -292,7 +292,7 @@ function memberRows(
       // A linked ID outside the record grammar keeps its published spelling; a row never fails the call.
       documentId:
         row.dok_id === undefined ? undefined : (canonicalRecordId(row.dok_id) ?? row.dok_id),
-      ...(row.votering_url_xml ? { sourceUrl: sourceUrl(row.votering_url_xml) } : {}),
+      ...(row.votering_url_xml ? { sourceUrl: sourceUrl(row.votering_url_xml, 'vote') } : {}),
     }))
     .sort(selection ? ballotOrder : memberOrder);
 }
@@ -326,14 +326,14 @@ function memberOrder(a: VoteRow, b: VoteRow): number {
     compareText(designationKey(a.report), designationKey(b.report), 'first') ||
     (a.point ?? 0) - (b.point ?? 0) ||
     compareText(a.avser, b.avser, 'first') ||
-    compareText(a.voteId.toUpperCase(), b.voteId.toUpperCase(), 'first')
+    compareText(a.voteId, b.voteId, 'first')
   );
 }
 
 /** One point's ballots: voteId, then memberId, with avser as the final identity tiebreak. */
 function ballotOrder(a: VoteRow, b: VoteRow): number {
   return (
-    compareText(a.voteId.toUpperCase(), b.voteId.toUpperCase(), 'first') ||
+    compareText(a.voteId, b.voteId, 'first') ||
     compareText(a.memberId, b.memberId, 'first') ||
     compareText(a.avser, b.avser, 'first')
   );

@@ -68,7 +68,7 @@ describe('report ballots', () => {
       if (ballots)
         expect(domain.votes).toEqual([
           {
-            voteId: 'v1',
+            voteId: 'V1',
             memberId: '0001',
             session: '2024/25',
             report: 'KU1',

@@ -882,6 +882,115 @@ describe('member public contracts', () => {
     });
     expect(domainText(former)).toEqual(riksdagSearchMembers.output.parse(former.structuredContent));
   });
+  it('explains how to widen an empty member name search without re-suggesting active defaults', async () => {
+    const network = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      const query = new URL(String(url)).searchParams;
+      const historical = {
+        ...memberRows()[2]!,
+        tilltalsnamn: 'Göran',
+        efternamn: 'Persson',
+      };
+      return Response.json(
+        registerPayload(
+          query.get('rdlstatus') === 'samtliga' && query.get('enamn') === 'Persson'
+            ? [historical]
+            : memberRows(),
+        ),
+      );
+    });
+    initRiksdagService({ fetch: network });
+    const args = { nameContains: 'Göran Persson' };
+    const empty = await runToolContract(riksdagSearchMembers, args);
+    const guide = assertSuccess(empty).notices.join(' ');
+    expect(guide).toContain('register: "all"');
+    expect(guide).toContain('familyNamePrefix');
+    expect(guide).not.toContain('sitting: "all"');
+    expect(domainText(empty)).toEqual(riksdagSearchMembers.output.parse(empty.structuredContent));
+    const restricted = await runToolContract(riksdagSearchMembers, {
+      ...args,
+      party: 'S',
+      constituency: 'Stockholms kommun',
+      sitting: 'serving',
+    });
+    const restrictedGuide = assertSuccess(restricted).notices.join(' ');
+    expect(restrictedGuide).toContain('register: "all"');
+    expect(restrictedGuide).toContain('sitting: "all"');
+    expect(restrictedGuide).toContain('constituency');
+    const historical = await runToolContract(riksdagSearchMembers, {
+      ...args,
+      register: 'all',
+      familyNamePrefix: 'Persson',
+    });
+    expect(historical.structuredContent).toMatchObject({ totalCount: 1 });
+    expect(assertSuccess(historical).notices.join(' ')).not.toContain('retry');
+    expect(network).toHaveBeenCalledTimes(3);
+  });
+  it.each(['service', 'all'] as const)(
+    'classifies published non-serving statuses in the %s register and in member details',
+    async (register) => {
+      const statuses = [
+        'Tjänstledig riksdagsledamot',
+        'Tjänstledig ersättare',
+        'Avgången riksdagsledamot',
+        'Avliden  2016-08-07',
+        'Avliden',
+      ];
+      const controls = [
+        'Avlidenförklaring',
+        'Talman',
+        'Finansminister',
+        'Ledamot i Riksbanksfullmäktige',
+        undefined,
+      ];
+      const source = [...statuses, ...controls].map((status, index) => ({
+        ...memberDetail(0),
+        intressent_id: String(index + 1).padStart(4, '0'),
+        sourceid: `synthetic-${index + 1}`,
+        status,
+      }));
+      initRiksdagService({
+        fetch: async (url) => {
+          const iid = new URL(String(url)).searchParams.get('iid');
+          const rows = source.filter((row) => iid === null || row.intressent_id === iid);
+          return Response.json(registerPayload(rows));
+        },
+      });
+      const filtered = await runToolContract(riksdagSearchMembers, {
+        register,
+        sitting: 'not_serving',
+        limit: 2,
+      });
+      assertSuccess(filtered);
+      const page = riksdagSearchMembers.output.parse(filtered.structuredContent);
+      expect(domainText(filtered)).toEqual(page);
+      expect(page.items.map(({ status }) => status)).toEqual(statuses.slice(0, 2));
+      expect(page.totalCount).toBe(statuses.length);
+      const next = await runToolContract(
+        riksdagSearchMembers,
+        continuationArgs(riksdagSearchMembers, page.nextCall),
+      );
+      expect(domainText(next)).toEqual(riksdagSearchMembers.output.parse(next.structuredContent));
+      expect(next.structuredContent).toMatchObject({
+        items: statuses
+          .slice(2, 4)
+          .map((status) => ({ status, serviceClassification: 'not_serving' })),
+      });
+      const all = await runToolContract(riksdagSearchMembers, { register });
+      expect(
+        riksdagSearchMembers.output
+          .parse(all.structuredContent)
+          .items.slice(statuses.length)
+          .map((row) => row.serviceClassification),
+      ).toEqual(controls.map(() => 'unknown'));
+      const detail = await runToolContract(riksdagGetMember, { memberId: '0002' });
+      expect(assertSuccess(detail).notices.join(' ')).not.toContain('no register');
+      expect(detail.structuredContent).toMatchObject({
+        status: statuses[1],
+        serviceClassification: 'not_serving',
+      });
+      expect(domainText(detail)).toEqual(riksdagGetMember.output.parse(detail.structuredContent));
+    },
+  );
   it('retains source-only identity with actionable no-detail guidance on both surfaces', async () => {
     const network = vi.fn<typeof fetch>().mockImplementation(async () =>
       Response.json({

@@ -118,6 +118,18 @@ export const assignmentSchema = z
   })
   .describe('A published assignment.');
 
+const NON_SERVING_STATUSES = new Set([
+  'Tidigare ersättare',
+  'Tidigare riksdagsledamot',
+  'Tillgänglig ersättare',
+  'Tidigare statsråd',
+  'Europaparlamentariker',
+  'Tidigare europaparlamentariker',
+  'Tjänstledig riksdagsledamot',
+  'Tjänstledig ersättare',
+  'Avgången riksdagsledamot',
+]);
+
 function classification(status: string | undefined): 'serving' | 'not_serving' | 'unknown' {
   if (
     status === 'Tjänstgörande riksdagsledamot' ||
@@ -129,14 +141,7 @@ function classification(status: string | undefined): 'serving' | 'not_serving' |
     return 'serving';
   if (
     status !== undefined &&
-    [
-      'Tidigare ersättare',
-      'Tidigare riksdagsledamot',
-      'Tillgänglig ersättare',
-      'Tidigare statsråd',
-      'Europaparlamentariker',
-      'Tidigare europaparlamentariker',
-    ].includes(status)
+    (NON_SERVING_STATUSES.has(status) || /^Avliden(?:\s+\d{4}-\d{2}-\d{2})?$/.test(status))
   )
     return 'not_serving';
   return 'unknown';

@@ -348,12 +348,17 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
       if (requestedLimit > 500) enrichment.notices.push('Requested limit was clamped to 500.');
       const renamed = party && partyRenameNotice(party, { route: 'votes', session });
       if (renamed) enrichment.notices.push(renamed);
-      if (loaded.rows.length === 0)
+      if (loaded.rows.length === 0) {
         enrichment.notices.push(
           report === undefined
             ? 'No published main votes matched these filters. Check memberId with riksdag_search_members and session with riksdag_list_reference; no votes does not establish absence or an acclamation decision.'
             : `No published main votes by this member matched report ${report}${input.point === undefined ? '' : ` point ${input.point}`} in this session; this does not establish absence or an acclamation decision. riksdag_get_votes in report mode shows each point's decision method.`,
         );
+        if (party !== undefined)
+          enrichment.notices.push(
+            `The party filter ${party} may exclude votes for this selection. Retry without party to check.`,
+          );
+      }
       if (offset > loaded.rows.length)
         enrichment.notices.push(
           'The row offset is beyond the filtered result; this is an empty terminal page.',
@@ -434,9 +439,13 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
         'unknown_point',
         'The authoritative report does not contain the requested point.',
       );
+    if (loaded.decisions.length === 0)
+      enrichment.notices.push(
+        `Report ${loaded.report} has no published points in the source status record. Call riksdag_get_document with documentId ${loaded.documentId} and sections ["activities", "text"] to check the published activities and any available report text.`,
+      );
     if (loaded.plannedDecision)
       enrichment.notices.push(
-        `The chamber has not decided report ${loaded.report}; its decision is listed as planned${loaded.plannedDecision.date === undefined ? '' : ` for ${loaded.plannedDecision.date}`}. The points carry the committee's proposals, not chamber decisions.`,
+        `The chamber has not decided report ${loaded.report}; its decision is listed as planned${loaded.plannedDecision.date === undefined ? '' : ` for ${loaded.plannedDecision.date}`}.${loaded.decisions.length ? " The points carry the committee's proposals, not chamber decisions." : ''}`,
       );
     const selected = requestedDecision ? [requestedDecision] : loaded.decisions;
     if (pointOffset > selected.length)

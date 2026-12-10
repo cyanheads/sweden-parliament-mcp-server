@@ -381,7 +381,7 @@ describe('document endpoint contracts', () => {
         proposal: 'Förslag 3',
         proposalSourceHtml: '<p>Förslag 3</p>',
         decisionType: 'röstning',
-        voteId: 'vote-3',
+        voteId: 'VOTE-3',
         winner: 'utskottet',
         session: '2024/25',
         report: 'KU1',
