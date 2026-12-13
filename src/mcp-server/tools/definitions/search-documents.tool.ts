@@ -263,7 +263,7 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
       enrichment.notices.push(
         `Skipped ${skippedCalendarRows} calendar ${skippedCalendarRows === 1 ? 'row' : 'rows'} with no record ID (such as cancelled entries) the source returned among these documents; offset indexes documents only, and totalCount still counts the skipped rows.`,
       );
-    // Every record of the page reads through riksdag_get_document unless one carries a suffixed ID.
+    // Every record of the page reads through riksdag_get_document unless one carries a wider source ID.
     const pageReadable = domain.items.every(
       ({ documentId }) => canonicalDocumentId(documentId) !== undefined,
     );
@@ -310,7 +310,7 @@ export const riksdagSearchDocuments = tool('riksdag_search_documents', {
     if (unreadable.length > 0) {
       const one = unreadable.length === 1;
       enrichment.notices.push(
-        `riksdag_get_document does not accept ${unreadable.length} listed record ${one ? 'ID' : 'IDs'} with a hyphen or underscore suffix: ${unreadable.join(', ')}. Read ${one ? 'that record from its' : 'those records from their'} statusUrl (status JSON) or sourceUrl.`,
+        `riksdag_get_document does not accept ${unreadable.length} listed record ${one ? 'ID' : 'IDs'}: ${unreadable.join(', ')}. Read ${one ? 'that record from its' : 'those records from their'} statusUrl (status JSON) or sourceUrl.`,
       );
     }
     const hasMore = input.offset <= domain.items.length && domain.hasMore;

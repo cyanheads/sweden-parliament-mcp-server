@@ -18,6 +18,7 @@ import {
   formatString,
   normalizeDocumentId,
   optionalString,
+  parseIsoDate,
 } from '../../../services/riksdag/normalize.js';
 import {
   effectiveQuery,
@@ -312,10 +313,33 @@ export const riksdagGetDocument = tool('riksdag_get_document', {
       textAvailable: record.text !== undefined,
     };
     if (selected.includes('metadata')) output.metadata = record.metadata;
-    if (record.metadata.versionKind === 'consolidated')
+    if (record.metadata.versionKind === 'consolidated') {
       enrichment.notices.push(
         'Consolidated published text; not an as-enacted or point-in-time legal version.',
       );
+      const { repealed, repealedAt, repealedBy } = record.metadata;
+      if (repealed) {
+        enrichment.notices.push(
+          `This SFS statute was repealed${repealedAt ? ` on ${repealedAt}` : ''}${repealedBy ? ` by ${repealedBy}` : ''}.`,
+        );
+      } else if (repealedAt !== undefined && parseIsoDate(repealedAt) !== undefined) {
+        enrichment.notices.push(
+          `This SFS statute is scheduled for repeal on ${repealedAt}${repealedBy ? ` by ${repealedBy}` : ''}.`,
+        );
+      } else if (repealedAt !== undefined && repealedBy !== undefined) {
+        enrichment.notices.push(
+          `Published SFS repeal metadata records repeal date "${repealedAt}" and repealing act ${repealedBy}; verify whether repeal is in effect.`,
+        );
+      } else if (repealedAt !== undefined) {
+        enrichment.notices.push(
+          `Published SFS repeal metadata records repeal date "${repealedAt}"; verify whether repeal is in effect.`,
+        );
+      } else if (repealedBy !== undefined) {
+        enrichment.notices.push(
+          `Published SFS repeal metadata records repealing act ${repealedBy} without a repeal date; verify whether repeal is in effect.`,
+        );
+      }
+    }
     output.sectionPages = [];
     for (const section of arrayKeys) {
       if (!selected.includes(section)) continue;
@@ -358,7 +382,7 @@ export const riksdagGetDocument = tool('riksdag_get_document', {
     if (unreadable.length > 0) {
       const one = unreadable.length === 1;
       enrichment.notices.push(
-        `riksdag_get_document does not accept ${unreadable.length} referenced record ${one ? 'ID' : 'IDs'} with a hyphen or underscore suffix; read ${one ? 'it' : 'each'} from its status JSON: ${unreadable.map((id) => `${id} at ${documentStatusUrl(id)}`).join(', ')}.`,
+        `riksdag_get_document does not accept ${unreadable.length} referenced record ${one ? 'ID' : 'IDs'}; read ${one ? 'it' : 'each'} from its status JSON: ${unreadable.map((id) => `${id} at ${documentStatusUrl(id)}`).join(', ')}.`,
       );
     }
     output.truncated = output.sectionPages.some((page) => page.hasMore);

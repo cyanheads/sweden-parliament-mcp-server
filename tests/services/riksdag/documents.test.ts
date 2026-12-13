@@ -2,7 +2,9 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  documentStatusUrl,
   loadDocumentStatus,
+  parseStatusradRepeal,
   resolveReport,
   searchDocuments,
 } from '@/services/riksdag/documents.js';
@@ -1093,4 +1095,418 @@ describe('in-document anchors in converted status text', () => {
       service.dispose();
     }
   });
+});
+
+describe('historical SFS record IDs and percent-encoded document links', () => {
+  const sfsRow = (dok_id: string, traff: number, extra: Record<string, unknown> = {}) => ({
+    database: 'dokument',
+    dok_id,
+    doktyp: 'sfs',
+    subtyp: 'sfst',
+    rm: dok_id.slice(4, 8),
+    titel: `Historisk författning ${dok_id}`,
+    traff: String(traff),
+    ...extra,
+  });
+
+  it('lists all four pre-1912 SFS shapes without colliding 48s1 and 48 s.1 and percent-encodes space links', async () => {
+    const rows = [
+      sfsRow('sfs-1757-0119', 1, {
+        dokument_url_html: '//data.riksdagen.se/dokument/sfs-1757-0119.html',
+      }),
+      sfsRow('sfs-1736-0123 1', 2),
+      sfsRow('sfs-1904-48s1', 3, {
+        dokument_url_html: '//data.riksdagen.se/dokument/sfs-1904-48s1.html',
+      }),
+      sfsRow('sfs-1904-48 s.1', 4, {
+        dokument_url_html: '//data.riksdagen.se/dokument/sfs-1904-48 s.1.html',
+      }),
+      sfsRow('sfs-1899-bih. 25', 5),
+      sfsRow('sfs-1901-bih. 56 s. 1', 6),
+    ];
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ dokumentlista: { '@traffar': String(rows.length), dokument: rows } }),
+      );
+    const service = new RiksdagService({ fetch: network });
+    using budget = createToolBudget();
+    try {
+      const page = await searchDocuments(
+        service,
+        { page: 1, pageSize: 10, documentType: 'sfs' },
+        budget,
+      );
+      expect(network).toHaveBeenCalledTimes(1);
+      expect(page.items.map((item) => item.documentId)).toEqual([
+        'sfs-1757-0119',
+        'sfs-1736-0123 1',
+        'sfs-1904-48s1',
+        'sfs-1904-48 s.1',
+        'sfs-1899-bih. 25',
+        'sfs-1901-bih. 56 s. 1',
+      ]);
+      expect(page.items[3]).toMatchObject({
+        sourceUrl: 'https://data.riksdagen.se/dokument/sfs-1904-48%20s.1.html',
+        statusUrl: 'https://data.riksdagen.se/dokumentstatus/sfs-1904-48%20s.1.json',
+      });
+      expect(page.items[5]).toMatchObject({
+        sourceUrl: 'https://data.riksdagen.se/dokument/sfs-1901-bih.%2056%20s.%201',
+        statusUrl: 'https://data.riksdagen.se/dokumentstatus/sfs-1901-bih.%2056%20s.%201.json',
+      });
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it('percent-encodes both space-bearing historical SFS IDs and Swedish non-ASCII IDs in documentStatusUrl', () => {
+    expect(documentStatusUrl('sfs-1901-bih. 56 s. 1')).toBe(
+      'https://data.riksdagen.se/dokumentstatus/sfs-1901-bih.%2056%20s.%201.json',
+    );
+    expect(documentStatusUrl('HC01FÖU1')).toBe(
+      'https://data.riksdagen.se/dokumentstatus/HC01F%C3%96U1.json',
+    );
+    expect(documentStatusUrl('HC01KU1')).toBe(
+      'https://data.riksdagen.se/dokumentstatus/HC01KU1.json',
+    );
+  });
+
+  it.each(['sfs-N2026-07', 'sfs-1901-bih.  56 s. 1', 'sfs-1900-../secret', 'sfs-1904-48 s.'])(
+    'still fails a search page carrying malformed historical SFS ID %j',
+    async (badId) => {
+      const service = new RiksdagService({
+        fetch: async () =>
+          Response.json({
+            dokumentlista: { '@traffar': '1', dokument: [sfsRow(badId, 1)] },
+          }),
+      });
+      using budget = createToolBudget();
+      try {
+        await expect(
+          searchDocuments(service, { page: 1, pageSize: 10, documentType: 'sfs' }, budget),
+        ).rejects.toMatchObject({ data: { reason: 'upstream_schema_invalid' } });
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it('reads historical SFS record IDs in status references', async () => {
+    const service = new RiksdagService({
+      fetch: async () =>
+        Response.json({
+          dokumentstatus: {
+            dokument: { dok_id: 'sfs-2000-100', doktyp: 'sfs' },
+            dokreferens: {
+              referens: [
+                { referenstyp: 'upphäver', ref_dok_id: 'sfs-1901-bih. 56 s. 1' },
+                { referenstyp: 'ändrar', ref_dok_id: 'sfs-1904-48s1' },
+              ],
+            },
+          },
+        }),
+    });
+    using budget = createToolBudget();
+    try {
+      const result = await loadDocumentStatus(service, 'sfs-2000-100', budget);
+      if (!result.found) throw new Error('Expected synthetic record.');
+      expect(result.record.references.map((ref) => ref.documentId)).toEqual([
+        'sfs-1901-bih. 56 s. 1',
+        'sfs-1904-48s1',
+      ]);
+    } finally {
+      service.dispose();
+    }
+  });
+});
+
+describe('SFS repeal status in search and detail', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('characterizes in-force SFS search and detail rows omitting repeal metadata with one request each', async () => {
+    const searchFetch = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        dokumentlista: {
+          '@traffar': '1',
+          dokument: [
+            {
+              dok_id: 'sfs-2018-218',
+              doktyp: 'sfs',
+              subtyp: 'sfst',
+              rm: '2018',
+              beteckning: '2018:218',
+              titel: 'Lag med kompletterande bestämmelser till EU:s dataskyddsförordning',
+              sokdata: {
+                statusrad:
+                  '<dl><dt>Utfärdad</dt><dd>2018-04-19</dd><dt>Ändrad</dt><dd>t.o.m. SFS 2026:1</dd></dl>',
+              },
+            },
+          ],
+        },
+      }),
+    );
+    const statusFetch = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        dokumentstatus: {
+          dokument: { dok_id: 'sfs-2018-218', doktyp: 'sfs', subtyp: 'sfst', text: '1 §' },
+          dokuppgift: {
+            uppgift: [{ kod: 'utfardad', namn: 'utfardad', text: '2018-04-19 00:00:00' }],
+          },
+        },
+      }),
+    );
+    const searchService = new RiksdagService({ fetch: searchFetch });
+    const statusService = new RiksdagService({ fetch: statusFetch });
+    using budget = createToolBudget();
+    try {
+      const page = await searchDocuments(
+        searchService,
+        { page: 1, pageSize: 10, documentType: 'sfs' },
+        budget,
+      );
+      expect(searchFetch).toHaveBeenCalledTimes(1);
+      expect(page.items[0]).not.toHaveProperty('repealed');
+      expect(page.items[0]).not.toHaveProperty('repealedAt');
+      expect(page.items[0]).not.toHaveProperty('repealedBy');
+
+      const detail = await loadDocumentStatus(statusService, 'sfs-2018-218', budget);
+      expect(statusFetch).toHaveBeenCalledTimes(1);
+      if (!detail.found) throw new Error('Expected synthetic record.');
+      expect(detail.record.metadata).not.toHaveProperty('repealed');
+      expect(detail.record.metadata).not.toHaveProperty('repealedAt');
+      expect(detail.record.metadata).not.toHaveProperty('repealedBy');
+    } finally {
+      searchService.dispose();
+      statusService.dispose();
+    }
+  });
+
+  it('extracts SFS repeal status from search sokdata.statusrad using retrievedAt UTC date with zero extra requests', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+    const rows = [
+      {
+        dok_id: 'sfs-1998-204',
+        doktyp: 'sfs',
+        sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt></dl>' },
+      },
+      {
+        dok_id: 'sfs-2024-925',
+        doktyp: 'sfs',
+        sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2025-07-01</dd></dl>' },
+      },
+      {
+        dok_id: 'sfs-2026-100',
+        doktyp: 'sfs',
+        sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2026-12-13</dd></dl>' },
+      },
+      {
+        dok_id: 'sfs-2018-1520',
+        doktyp: 'sfs',
+        sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2027-01-01</dd></dl>' },
+      },
+      {
+        dok_id: 'sfs-2018-218',
+        doktyp: 'sfs',
+        sokdata: {
+          statusrad: '<dl><dt>Utfärdad</dt><dd>2018-04-19</dd></dl>',
+        },
+      },
+      {
+        dok_id: 'sfs-1999-1',
+        doktyp: 'sfs',
+        sokdata: {
+          statusrad:
+            '<dl><dt>Författningen är upphävd</dt><dt>Utfärdad</dt><dd>1999-01-01</dd></dl>',
+        },
+      },
+      {
+        dok_id: 'sfs-1999-2',
+        doktyp: 'sfs',
+        sokdata: {
+          statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2025-02-30</dd></dl>',
+        },
+      },
+      {
+        dok_id: 'sfs-1999-3',
+        doktyp: 'sfs',
+        sokdata: null,
+      },
+      {
+        dok_id: 'HC031',
+        doktyp: 'prop',
+        sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2020-01-01</dd></dl>' },
+      },
+    ];
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ dokumentlista: { '@traffar': String(rows.length), dokument: rows } }),
+      );
+    const service = new RiksdagService({ fetch: network });
+    using budget = createToolBudget();
+    try {
+      const page = await searchDocuments(service, { page: 1, pageSize: 20 }, budget);
+      expect(network).toHaveBeenCalledTimes(1);
+      const byId = new Map(page.items.map((item) => [item.documentId, item]));
+      expect(byId.get('sfs-1998-204')).toMatchObject({ repealed: true });
+      expect(byId.get('sfs-1998-204')).not.toHaveProperty('repealedAt');
+      expect(byId.get('sfs-1998-204')).not.toHaveProperty('repealedBy');
+
+      expect(byId.get('sfs-2024-925')).toMatchObject({ repealed: true, repealedAt: '2025-07-01' });
+      expect(byId.get('sfs-2024-925')).not.toHaveProperty('repealedBy');
+
+      expect(byId.get('sfs-2026-100')).toMatchObject({ repealed: true, repealedAt: '2026-12-13' });
+
+      expect(byId.get('sfs-2018-1520')).toMatchObject({ repealedAt: '2027-01-01' });
+      expect(byId.get('sfs-2018-1520')).not.toHaveProperty('repealed');
+
+      expect(byId.get('sfs-2018-218')).not.toHaveProperty('repealed');
+      expect(byId.get('sfs-2018-218')).not.toHaveProperty('repealedAt');
+
+      expect(byId.get('sfs-1999-1')).toMatchObject({ repealed: true });
+      expect(byId.get('sfs-1999-1')).not.toHaveProperty('repealedAt');
+
+      expect(byId.get('sfs-1999-2')).not.toHaveProperty('repealed');
+      expect(byId.get('sfs-1999-2')).not.toHaveProperty('repealedAt');
+
+      expect(byId.get('sfs-1999-3')).not.toHaveProperty('repealed');
+
+      expect(byId.get('HC031')).not.toHaveProperty('repealed');
+      expect(byId.get('HC031')).not.toHaveProperty('repealedAt');
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it('handles statusrad HTML whitespace, attributes, unclosed tags and intervening text safely', () => {
+    const retrievedAt = '2026-12-13T13:00:00.000Z';
+    expect(
+      parseStatusradRepeal(
+        '<DL><DT class="x">\n  Författningen är upphävd \n</DT>\n  <DD class="y">\n  2025-07-01 \n</DD></DL>',
+        retrievedAt,
+      ),
+    ).toEqual({ repealed: true, repealedAt: '2025-07-01' });
+    expect(
+      parseStatusradRepeal('<dl><dt>Författningen är upphävd</dt><dd>2027-01-01', retrievedAt),
+    ).toEqual({});
+    expect(
+      parseStatusradRepeal(
+        '<dl><dt>Författningen är upphävd</dt>extra<dd>2025-07-01</dd></dl>',
+        retrievedAt,
+      ),
+    ).toEqual({ repealed: true });
+    expect(
+      parseStatusradRepeal('<dl><dt>Författningen är upphävd</dt><dd>  </dd></dl>', retrievedAt),
+    ).toEqual({ repealed: true });
+  });
+
+  it.each([
+    {
+      name: 'past ISO datetime and spaced upphnr',
+      doktyp: 'sfs',
+      dok_id: 'sfs-1998-204',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: '2018-05-25 00:00:00' },
+        { kod: 'upphnr', namn: 'upphnr', text: ' SFS 2018:218 ' },
+      ],
+      expected: { repealed: true, repealedAt: '2018-05-25', repealedBy: 'SFS 2018:218' },
+      omitted: [] as string[],
+    },
+    {
+      name: 'future ISO datetime (scheduled repeal)',
+      doktyp: 'sfs',
+      dok_id: 'sfs-2018-1520',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: '2027-01-01 00:00:00' },
+        { kod: 'upphnr', namn: 'upphnr', text: 'SFS 2026:1522' },
+      ],
+      expected: { repealedAt: '2027-01-01', repealedBy: 'SFS 2026:1522' },
+      omitted: ['repealed'],
+    },
+    {
+      name: 'same-day UTC boundary',
+      doktyp: 'sfs',
+      dok_id: 'sfs-2026-100',
+      props: [{ kod: 'upphavd', namn: 'upphavd', text: '2026-12-13 00:00:00' }],
+      expected: { repealed: true, repealedAt: '2026-12-13' },
+      omitted: ['repealedBy'],
+    },
+    {
+      name: 'date-only upphavd and spaceless upphnr',
+      doktyp: 'sfs',
+      dok_id: 'sfs-1989-1077',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: '1991-11-06' },
+        { kod: 'upphnr', namn: 'upphnr', text: 'SFS1991:1384' },
+      ],
+      expected: { repealed: true, repealedAt: '1991-11-06', repealedBy: 'SFS1991:1384' },
+      omitted: [],
+    },
+    {
+      name: 'non-ISO upphavd text',
+      doktyp: 'sfs',
+      dok_id: 'sfs-1999-10',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: ' Enligt särskild lag ' },
+        { kod: 'upphnr', namn: 'upphnr', text: 'SFS 2020:1' },
+      ],
+      expected: { repealedAt: 'Enligt särskild lag', repealedBy: 'SFS 2020:1' },
+      omitted: ['repealed'],
+    },
+    {
+      name: 'impossible Gregorian upphavd date',
+      doktyp: 'sfs',
+      dok_id: 'sfs-1999-11',
+      props: [{ kod: 'upphavd', namn: 'upphavd', text: '2025-02-30 00:00:00' }],
+      expected: { repealedAt: '2025-02-30 00:00:00' },
+      omitted: ['repealed', 'repealedBy'],
+    },
+    {
+      name: 'upphnr without upphavd',
+      doktyp: 'sfs',
+      dok_id: 'sfs-1999-12',
+      props: [{ kod: 'upphnr', namn: 'upphnr', text: 'SFS 2018:218' }],
+      expected: { repealedBy: 'SFS 2018:218' },
+      omitted: ['repealed', 'repealedAt'],
+    },
+    {
+      name: 'non-SFS document carrying upphavd and upphnr',
+      doktyp: 'bet',
+      dok_id: 'HC01KU1',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: '2018-05-25 00:00:00' },
+        { kod: 'upphnr', namn: 'upphnr', text: 'SFS 2018:218' },
+      ],
+      expected: {},
+      omitted: ['repealed', 'repealedAt', 'repealedBy'],
+    },
+  ])(
+    'normalizes detail repeal metadata for $name with one request',
+    async ({ doktyp, dok_id, props, expected, omitted }) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+      const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+        Response.json({
+          dokumentstatus: {
+            dokument: { dok_id, doktyp, text: '1 §' },
+            dokuppgift: { uppgift: props },
+          },
+        }),
+      );
+      const service = new RiksdagService({ fetch: network });
+      using budget = createToolBudget();
+      try {
+        const result = await loadDocumentStatus(service, dok_id, budget);
+        expect(network).toHaveBeenCalledTimes(1);
+        if (!result.found) throw new Error('Expected synthetic record.');
+        expect(result.record.metadata).toMatchObject(expected);
+        for (const key of omitted) expect(result.record.metadata).not.toHaveProperty(key);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 });

@@ -295,16 +295,28 @@ export function canonicalDocumentId(value: string): string | undefined {
 }
 
 /**
+ * Pre-1912 SFS record IDs the source publishes outside the caller grammar: leading-zero numbers
+ * (`sfs-1757-0119`), part numbers (`sfs-1736-0123 1`), page refs (`sfs-1904-48s1`,
+ * `sfs-1904-48 s.1`, `sfs-1829-49 s. 279`), and supplements (`sfs-1899-bih. 25`,
+ * `sfs-1901-bih. 56 s. 1`). Disjoint branch starts keep matching strictly linear-time; spelled-out
+ * ASCII letters exclude non-ASCII case folds such as LONG S.
+ */
+const HISTORICAL_SFS_ID =
+  /^[Ss][Ff][Ss]-[1-9]\d{3}-(?:0\d+(?: [1-9]\d*)?|[1-9]\d*(?: [1-9]\d*| ?[Ss]\.? ?[1-9]\d*)|[Bb][Ii][Hh]\. [1-9]\d*(?: [Ss]\. ?[1-9]\d*)?)$/;
+
+/**
  * The canonical spelling of a document ID as source records carry it: every
- * {@link canonicalDocumentId} form, or an ordinary document ID followed by one `-` or `_` and ASCII
+ * {@link canonicalDocumentId} form, a pre-1912 historical SFS record ID (lowercased, preserving
+ * exact spacing and dots), or an ordinary document ID followed by one `-` or `_` and ASCII
  * letters or digits (`H3C120160205ur-fs`, `H4A4170517-1`, `GU0L39_5OOQ`), uppercased; undefined for
- * any other value. The suffixed forms are wider than the caller-input grammar, which
+ * any other value. The extra forms are wider than the caller-input grammar, which
  * `normalizeDocumentId` and the advertised input pattern keep.
  */
 export function canonicalRecordId(value: string): string | undefined {
   const canonical = canonicalDocumentId(value);
   if (canonical !== undefined) return canonical;
   const id = value.trim().normalize('NFC');
+  if (HISTORICAL_SFS_ID.test(id)) return id.toLowerCase();
   const separator = id.search(/[-_]/);
   return separator !== -1 &&
     ORDINARY_DOCUMENT_ID.test(id.slice(0, separator)) &&
@@ -369,19 +381,24 @@ export function normalizeReport(value: string, session: string): string {
   return `${(COMMITTEE_FOLDS.get(exactKey(prefix)) ?? prefix).toUpperCase()}${number}`;
 }
 
-/** Validate an actual Gregorian ISO date without JavaScript date overflow; `field` names the caller's input field in the rejection. */
-export function normalizeDate(value: string, field = 'date'): string {
+/** Validate an actual Gregorian ISO date (YYYY-MM-DD) without JS date overflow; undefined if invalid. */
+export function parseIsoDate(value: string): string | undefined {
   const date = value.trim();
   const match = /^([1-9]\d{3})-(\d{2})-(\d{2})$/.exec(date);
-  if (!match) return invalid('date', field);
+  if (!match) return undefined;
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   const monthLength = lengths[month - 1];
-  if (monthLength === undefined || day < 1 || day > monthLength) return invalid('date', field);
+  if (monthLength === undefined || day < 1 || day > monthLength) return undefined;
   return date;
+}
+
+/** Validate an actual Gregorian ISO date without JavaScript date overflow; `field` names the caller's input field in the rejection. */
+export function normalizeDate(value: string, field = 'date'): string {
+  return parseIsoDate(value) ?? invalid('date', field);
 }
 
 /** Normalize optional inclusive date bounds and reject reversed intervals. */

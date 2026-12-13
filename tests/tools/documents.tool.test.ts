@@ -78,11 +78,20 @@ describe('document tool schema emission', () => {
       'unknown_section',
     );
   });
-  it('keeps rejecting the suffixed record IDs document search lists, in the pattern and the schema', () => {
+  it('keeps rejecting the suffixed and historical SFS record IDs document search lists, in the pattern and the schema', () => {
     const pattern = new RegExp(
       emitted(riksdagGetDocument.input, 'input').properties?.documentId?.pattern ?? '',
     );
-    for (const documentId of ['H3C120160205UR-FS', 'GU0L39_5OOQ', 'H4A4170517-1']) {
+    for (const documentId of [
+      'H3C120160205UR-FS',
+      'GU0L39_5OOQ',
+      'H4A4170517-1',
+      'sfs-1757-0119',
+      'sfs-1736-0123 1',
+      'sfs-1904-48s1',
+      'sfs-1904-48 s.1',
+      'sfs-1901-bih. 56 s. 1',
+    ]) {
       expect(pattern.test(documentId), documentId).toBe(false);
       expect(riksdagGetDocument.input.safeParse({ documentId }).success, documentId).toBe(false);
     }

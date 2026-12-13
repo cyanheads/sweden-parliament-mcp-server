@@ -2061,8 +2061,8 @@ describe('record IDs riksdag_get_document does not accept', () => {
   ];
   const listedNotice = (ids: string[]) =>
     ids.length === 1
-      ? `riksdag_get_document does not accept 1 listed record ID with a hyphen or underscore suffix: ${ids[0]}. Read that record from its statusUrl (status JSON) or sourceUrl.`
-      : `riksdag_get_document does not accept ${ids.length} listed record IDs with a hyphen or underscore suffix: ${ids.join(', ')}. Read those records from their statusUrl (status JSON) or sourceUrl.`;
+      ? `riksdag_get_document does not accept 1 listed record ID: ${ids[0]}. Read that record from its statusUrl (status JSON) or sourceUrl.`
+      : `riksdag_get_document does not accept ${ids.length} listed record IDs: ${ids.join(', ')}. Read those records from their statusUrl (status JSON) or sourceUrl.`;
   const search = async (args: { offset?: number } = {}) => {
     initRiksdagService({
       fetch: async () => Response.json({ dokumentlista: { '@traffar': '4', dokument: rows } }),
@@ -2157,7 +2157,7 @@ describe('record IDs riksdag_get_document does not accept', () => {
       'GU0L39_5OOQ',
     ]);
     expect(enrichment.notices).toEqual([
-      'riksdag_get_document does not accept 2 referenced record IDs with a hyphen or underscore suffix; read each from its status JSON: GU0L39_5OOQ at https://data.riksdagen.se/dokumentstatus/GU0L39_5OOQ.json, H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
+      'riksdag_get_document does not accept 2 referenced record IDs; read each from its status JSON: GU0L39_5OOQ at https://data.riksdagen.se/dokumentstatus/GU0L39_5OOQ.json, H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
     ]);
   });
   it.each([
@@ -2165,7 +2165,7 @@ describe('record IDs riksdag_get_document does not accept', () => {
       name: 'the returned reference page',
       args: { sections: ['references'], sectionOffset: 2, sectionLimit: 1 },
       notices: [
-        'riksdag_get_document does not accept 1 referenced record ID with a hyphen or underscore suffix; read it from its status JSON: H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
+        'riksdag_get_document does not accept 1 referenced record ID; read it from its status JSON: H4A4170517-1 at https://data.riksdagen.se/dokumentstatus/H4A4170517-1.json.',
       ],
     },
     { name: 'no reference page', args: { sections: ['metadata'] }, notices: [] },
@@ -2178,6 +2178,337 @@ describe('record IDs riksdag_get_document does not accept', () => {
     const { enrichment } = await read(args);
     expect(enrichment.notices).toEqual(notices);
   });
+
+  it('lists historical SFS record IDs with percent-encoded links, clickable Markdown sources, and format-neutral notice', async () => {
+    const sfsRows = [
+      {
+        database: 'dokument',
+        dok_id: 'sfs-1904-48s1',
+        doktyp: 'sfs',
+        subtyp: 'sfst',
+        rm: '1904',
+        titel: 'Lag om samäganderätt',
+        dokument_url_html: '//data.riksdagen.se/dokument/sfs-1904-48s1.html',
+        traff: '1',
+      },
+      {
+        database: 'dokument',
+        dok_id: 'sfs-1904-48 s.1',
+        doktyp: 'sfs',
+        subtyp: 'sfst',
+        rm: '1904',
+        titel: 'Lag om samäganderätt (annan utgåva)',
+        dokument_url_html: '//data.riksdagen.se/dokument/sfs-1904-48 s.1.html',
+        traff: '2',
+      },
+      {
+        database: 'dokument',
+        dok_id: 'sfs-1901-bih. 56 s. 1',
+        doktyp: 'sfs',
+        subtyp: 'sfst',
+        rm: '1901',
+        titel: 'Historisk stiftelseförfattning',
+        traff: '3',
+      },
+    ];
+    initRiksdagService({
+      fetch: async () => Response.json({ dokumentlista: { '@traffar': '3', dokument: sfsRows } }),
+    });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'sfs',
+      query: 'samäganderätt',
+      pageSize: 5,
+    });
+    const enrichment = assertSuccess(result);
+    const page = riksdagSearchDocuments.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(
+      page.items.map(({ documentId, statusUrl, sourceUrl }) => [documentId, statusUrl, sourceUrl]),
+    ).toEqual([
+      [
+        'sfs-1904-48s1',
+        'https://data.riksdagen.se/dokumentstatus/sfs-1904-48s1.json',
+        'https://data.riksdagen.se/dokument/sfs-1904-48s1.html',
+      ],
+      [
+        'sfs-1904-48 s.1',
+        'https://data.riksdagen.se/dokumentstatus/sfs-1904-48%20s.1.json',
+        'https://data.riksdagen.se/dokument/sfs-1904-48%20s.1.html',
+      ],
+      [
+        'sfs-1901-bih. 56 s. 1',
+        'https://data.riksdagen.se/dokumentstatus/sfs-1901-bih.%2056%20s.%201.json',
+        'https://data.riksdagen.se/dokument/sfs-1901-bih.%2056%20s.%201',
+      ],
+    ]);
+    expect(enrichment.notices).toEqual([
+      listedNotice(['sfs-1904-48s1', 'sfs-1904-48 s.1', 'sfs-1901-bih. 56 s. 1']),
+    ]);
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain(
+      '(<https://data.riksdagen.se/dokumentstatus/sfs-1901-bih.%2056%20s.%201.json>)',
+    );
+    expect(text).toContain('(<https://data.riksdagen.se/dokument/sfs-1901-bih.%2056%20s.%201>)');
+  });
+
+  it('names a referenced historical SFS ID with its percent-encoded statusUrl on both surfaces', async () => {
+    initRiksdagService({
+      fetch: async () =>
+        Response.json({
+          dokumentstatus: {
+            dokument: { dok_id: 'sfs-2000-100', doktyp: 'sfs' },
+            dokreferens: {
+              referens: [{ referenstyp: 'upphäver', ref_dok_id: 'sfs-1901-bih. 56 s. 1' }],
+            },
+          },
+        }),
+    });
+    const result = await runToolContract(riksdagGetDocument, {
+      documentId: '2000:100',
+      sections: ['references'],
+    });
+    const enrichment = assertSuccess(result);
+    const page = riksdagGetDocument.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(enrichment.notices).toContain(
+      'riksdag_get_document does not accept 1 referenced record ID; read it from its status JSON: sfs-1901-bih. 56 s. 1 at https://data.riksdagen.se/dokumentstatus/sfs-1901-bih.%2056%20s.%201.json.',
+    );
+  });
+});
+
+describe('SFS repeal status public contract', () => {
+  it('surfaces past, scheduled, undated and in-force SFS repeal states on search across both surfaces with one request', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+    const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        dokumentlista: {
+          '@traffar': '4',
+          dokument: [
+            {
+              dok_id: 'sfs-1998-204',
+              doktyp: 'sfs',
+              subtyp: 'sfst',
+              rm: '1998',
+              beteckning: '1998:204',
+              titel: 'Personuppgiftslag',
+              sokdata: { statusrad: '<dl><dt>Författningen är upphävd</dt></dl>' },
+            },
+            {
+              dok_id: 'sfs-2024-925',
+              doktyp: 'sfs',
+              subtyp: 'sfst',
+              rm: '2024',
+              beteckning: '2024:925',
+              sokdata: {
+                statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2025-07-01</dd></dl>',
+              },
+            },
+            {
+              dok_id: 'sfs-2018-1520',
+              doktyp: 'sfs',
+              subtyp: 'sfst',
+              rm: '2018',
+              beteckning: '2018:1520',
+              sokdata: {
+                statusrad: '<dl><dt>Författningen är upphävd</dt><dd>2027-01-01</dd></dl>',
+              },
+            },
+            {
+              dok_id: 'sfs-2018-218',
+              doktyp: 'sfs',
+              subtyp: 'sfst',
+              rm: '2018',
+              beteckning: '2018:218',
+              sokdata: {
+                statusrad: '<dl><dt>Utfärdad</dt><dd>2018-04-19</dd></dl>',
+              },
+            },
+          ],
+        },
+      }),
+    );
+    initRiksdagService({ fetch: network });
+    const result = await runToolContract(riksdagSearchDocuments, {
+      documentType: 'sfs',
+      pageSize: 10,
+    });
+    assertSuccess(result);
+    const page = riksdagSearchDocuments.output.parse(result.structuredContent);
+    expect(domainText(result)).toEqual(page);
+    expect(network).toHaveBeenCalledTimes(1);
+    expect(page.items[0]).toMatchObject({ documentId: 'sfs-1998-204', repealed: true });
+    expect(page.items[0]).not.toHaveProperty('repealedAt');
+    expect(page.items[1]).toMatchObject({
+      documentId: 'sfs-2024-925',
+      repealed: true,
+      repealedAt: '2025-07-01',
+    });
+    expect(page.items[2]).toMatchObject({
+      documentId: 'sfs-2018-1520',
+      repealedAt: '2027-01-01',
+    });
+    expect(page.items[2]).not.toHaveProperty('repealed');
+    expect(page.items[3]).not.toHaveProperty('repealed');
+    expect(page.items[3]).not.toHaveProperty('repealedAt');
+    expect(page.items[3]).not.toHaveProperty('repealedBy');
+  });
+
+  it('surfaces effective repeal on default SFS detail and text continuations without selecting properties', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+    const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        dokumentstatus: {
+          dokument: {
+            dok_id: 'sfs-1998-204',
+            doktyp: 'sfs',
+            subtyp: 'sfst',
+            beteckning: '1998:204',
+            text: '1 § Första stycket.\r\n2 § Andra stycket.',
+          },
+          dokuppgift: {
+            uppgift: [
+              { kod: 'upphavd', namn: 'upphavd', text: '2018-05-25 00:00:00' },
+              { kod: 'upphnr', namn: 'upphnr', text: 'SFS 2018:218' },
+            ],
+          },
+        },
+      }),
+    );
+    initRiksdagService({ fetch: network });
+    const first = await runToolContract(riksdagGetDocument, {
+      documentId: '1998:204',
+      textLength: 10,
+    });
+    const firstEnrichment = assertSuccess(first);
+    const firstPage = riksdagGetDocument.output.parse(first.structuredContent);
+    expect(domainText(first)).toEqual(firstPage);
+    expect(firstPage.metadata).toMatchObject({
+      repealed: true,
+      repealedAt: '2018-05-25',
+      repealedBy: 'SFS 2018:218',
+    });
+    expect(firstPage.properties).toBeUndefined();
+    expect(firstEnrichment.notices).toEqual([
+      'Consolidated published text; not an as-enacted or point-in-time legal version.',
+      'This SFS statute was repealed on 2018-05-25 by SFS 2018:218.',
+    ]);
+
+    const continued = await followCall(riksdagGetDocument, firstPage.nextTextCall);
+    const continuedEnrichment = assertSuccess(continued);
+    const continuedPage = riksdagGetDocument.output.parse(continued.structuredContent);
+    expect(domainText(continued)).toEqual(continuedPage);
+    expect(continuedEnrichment.notices).toEqual([
+      'Consolidated published text; not an as-enacted or point-in-time legal version.',
+      'This SFS statute was repealed on 2018-05-25 by SFS 2018:218.',
+    ]);
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces scheduled future repeal without past-repeal wording on default detail and text continuations', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+    const network = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        dokumentstatus: {
+          dokument: {
+            dok_id: 'sfs-2018-1520',
+            doktyp: 'sfs',
+            subtyp: 'sfst',
+            beteckning: '2018:1520',
+            text: '1 § Kommande upphävande.\r\n2 § Mer text.',
+          },
+          dokuppgift: {
+            uppgift: [
+              { kod: 'upphavd', namn: 'upphavd', text: '2027-01-01 00:00:00' },
+              { kod: 'upphnr', namn: 'upphnr', text: 'SFS 2026:1522' },
+            ],
+          },
+        },
+      }),
+    );
+    initRiksdagService({ fetch: network });
+    const first = await runToolContract(riksdagGetDocument, {
+      documentId: '2018:1520',
+      textLength: 10,
+    });
+    const firstEnrichment = assertSuccess(first);
+    const firstPage = riksdagGetDocument.output.parse(first.structuredContent);
+    expect(domainText(first)).toEqual(firstPage);
+    expect(firstPage.metadata).toMatchObject({
+      repealedAt: '2027-01-01',
+      repealedBy: 'SFS 2026:1522',
+    });
+    expect(firstPage.metadata).not.toHaveProperty('repealed');
+    const scheduledNotice =
+      'This SFS statute is scheduled for repeal on 2027-01-01 by SFS 2026:1522.';
+    expect(firstEnrichment.notices).toEqual([
+      'Consolidated published text; not an as-enacted or point-in-time legal version.',
+      scheduledNotice,
+    ]);
+    expect(scheduledNotice).not.toMatch(/was repealed|has been repealed|is repealed/i);
+
+    const continued = await followCall(riksdagGetDocument, firstPage.nextTextCall);
+    expect(assertSuccess(continued).notices).toContain(scheduledNotice);
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: 'non-ISO upphavd with upphnr',
+      props: [
+        { kod: 'upphavd', namn: 'upphavd', text: 'Enligt regeringsbeslut' },
+        { kod: 'upphnr', namn: 'upphnr', text: 'SFS1991:1384' },
+      ],
+      expectedNotice:
+        'Published SFS repeal metadata records repeal date "Enligt regeringsbeslut" and repealing act SFS1991:1384; verify whether repeal is in effect.',
+    },
+    {
+      name: 'non-ISO upphavd alone',
+      props: [{ kod: 'upphavd', namn: 'upphavd', text: '2025-02-30' }],
+      expectedNotice:
+        'Published SFS repeal metadata records repeal date "2025-02-30"; verify whether repeal is in effect.',
+    },
+    {
+      name: 'upphnr without upphavd',
+      props: [{ kod: 'upphnr', namn: 'upphnr', text: 'SFS 2018:218' }],
+      expectedNotice:
+        'Published SFS repeal metadata records repealing act SFS 2018:218 without a repeal date; verify whether repeal is in effect.',
+    },
+    {
+      name: 'past upphavd without upphnr',
+      props: [{ kod: 'upphavd', namn: 'upphavd', text: '2018-05-25 00:00:00' }],
+      expectedNotice: 'This SFS statute was repealed on 2018-05-25.',
+    },
+    {
+      name: 'future upphavd without upphnr',
+      props: [{ kod: 'upphavd', namn: 'upphavd', text: '2027-01-01' }],
+      expectedNotice: 'This SFS statute is scheduled for repeal on 2027-01-01.',
+    },
+  ])(
+    'emits truthful repeal notice for $name on both surfaces',
+    async ({ props, expectedNotice }) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-13T13:00:00.000Z'));
+      initRiksdagService({
+        fetch: async () =>
+          Response.json({
+            dokumentstatus: {
+              dokument: { dok_id: 'sfs-1999-5', doktyp: 'sfs', text: '1 §' },
+              dokuppgift: { uppgift: props },
+            },
+          }),
+      });
+      const result = await runToolContract(riksdagGetDocument, { documentId: '1999:5' });
+      const enrichment = assertSuccess(result);
+      expect(domainText(result)).toEqual(riksdagGetDocument.output.parse(result.structuredContent));
+      expect(enrichment.notices).toEqual([
+        'Consolidated published text; not an as-enacted or point-in-time legal version.',
+        expectedNotice,
+      ]);
+    },
+  );
 });
 
 describe('in-document anchors', () => {

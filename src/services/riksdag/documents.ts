@@ -7,6 +7,8 @@ import {
   normalizeMemberId,
   normalizeReport,
   normalizeSession,
+  optionalString,
+  parseIsoDate,
 } from './normalize.js';
 import type { RiksdagService } from './riksdag-service.js';
 import { htmlToMarkdown, revisionOf } from './text.js';
@@ -41,6 +43,7 @@ const wireDocument = z.object({
   dokument_url_html: s,
   dokument_url_text: s,
   dokumentstatus_url_xml: s,
+  sokdata: z.object({ statusrad: s }).nullish(),
   html: s,
   text: s,
 });
@@ -280,6 +283,22 @@ export const documentMetadataSchema = z
       .optional()
       .describe('SFS published consolidation, not a point-in-time legal version.'),
     consolidationLabel: z.string().optional().describe('Published SFS consolidation subtitle.'),
+    repealed: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Published SFS repeal effective on or before retrieval; absence does not establish in-force status.',
+      ),
+    repealedAt: z
+      .string()
+      .optional()
+      .describe(
+        'Published SFS repeal date (YYYY-MM-DD when ISO, else trimmed source text); may be in the future.',
+      ),
+    repealedBy: z
+      .string()
+      .optional()
+      .describe('Published repealing SFS designation, verbatim trimmed.'),
   })
   .describe('Document identity, publication metadata and source links.');
 /** Authoritative published decision, with source summary retained as typed table data. */
@@ -438,9 +457,9 @@ function recordDocumentId(value: string): string {
 /** A committee report's document ID, read back through `loadDocumentStatus` in the caller grammar. */
 const reportDocumentId = (value: string) => parseSourceIdentity(value, normalizeDocumentId);
 const sourceSession = (value: string) => parseSourceIdentity(value, normalizeSession);
-/** The fixed-origin status JSON link of a canonical document ID. */
+/** The fixed-origin status JSON link of a canonical document ID, percent-encoded for URL safety. */
 export const documentStatusUrl = (documentId: string) =>
-  `https://data.riksdagen.se/dokumentstatus/${documentId}.json`;
+  sourceUrl(`/dokumentstatus/${documentId}.json`);
 
 function identityFailure(): never {
   throw new McpError(
@@ -597,12 +616,135 @@ function validateSearch(
   const firstRow = (input.page - 1) * input.pageSize + skipHits + 1;
   return searchRecords(hits.filter((hit, i) => hitRow(hit, i, input) >= firstRow));
 }
+type SfsRepealMetadata = Pick<
+  z.infer<typeof documentMetadataSchema>,
+  'repealed' | 'repealedAt' | 'repealedBy'
+>;
+
+const REPEAL_DT_LABEL = 'författningen är upphävd';
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+}
+
+function isOpeningTag(html: string, start: number, end: number, tag: 'dt' | 'dd'): boolean {
+  const afterName = start + tag.length;
+  if (afterName > end) return false;
+  if (html.slice(start, afterName).toLowerCase() !== tag) return false;
+  return afterName === end || isAsciiWhitespace(html.charCodeAt(afterName));
+}
+
+function isClosingTag(html: string, start: number, end: number, tag: '/dt' | '/dd'): boolean {
+  const afterName = start + tag.length;
+  if (afterName > end) return false;
+  if (html.slice(start, afterName).toLowerCase() !== tag) return false;
+  for (let i = afterName; i < end; i++) {
+    if (!isAsciiWhitespace(html.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function parseRepealIsoDate(value: string): string | undefined {
+  const trimmed = value.trim();
+  const datePart = trimmed.endsWith(' 00:00:00') ? trimmed.slice(0, -9) : trimmed;
+  return parseIsoDate(datePart);
+}
+
+/**
+ * Single-pass linear-time parser for `sokdata.statusrad` HTML on SFS search rows.
+ * Extracts `<dt>Författningen är upphävd</dt>` and an immediately following `<dd>YYYY-MM-DD</dd>`.
+ */
+export function parseStatusradRepeal(html: string, retrievedAt: string): SfsRepealMetadata {
+  const retrievedUtcDate = retrievedAt.slice(0, 10);
+  let state: 'idle' | 'in_dt' | 'after_repeal_dt' | 'in_dd' = 'idle';
+  let contentStart = 0;
+  let ddText: string | undefined;
+
+  let pos = 0;
+  while (pos < html.length) {
+    const open = html.indexOf('<', pos);
+    if (open === -1) break;
+    const close = html.indexOf('>', open + 1);
+    if (close === -1) break;
+    const tagStart = open + 1;
+
+    if (state === 'idle') {
+      if (isOpeningTag(html, tagStart, close, 'dt')) {
+        state = 'in_dt';
+        contentStart = close + 1;
+      }
+    } else if (state === 'in_dt') {
+      if (isClosingTag(html, tagStart, close, '/dt')) {
+        const trimmed = html.slice(contentStart, open).trim();
+        if (
+          trimmed.length <= 64 &&
+          trimmed.normalize('NFC').toLocaleLowerCase('sv-SE') === REPEAL_DT_LABEL
+        ) {
+          state = 'after_repeal_dt';
+          contentStart = close + 1;
+        } else {
+          state = 'idle';
+        }
+      } else if (isOpeningTag(html, tagStart, close, 'dt')) {
+        contentStart = close + 1;
+      } else {
+        state = 'idle';
+      }
+    } else if (state === 'after_repeal_dt') {
+      if (
+        html.slice(contentStart, open).trim() === '' &&
+        isOpeningTag(html, tagStart, close, 'dd')
+      ) {
+        state = 'in_dd';
+        contentStart = close + 1;
+      } else {
+        break;
+      }
+    } else {
+      if (isClosingTag(html, tagStart, close, '/dd')) {
+        ddText = html.slice(contentStart, open).trim();
+      }
+      break;
+    }
+    pos = close + 1;
+  }
+
+  if (state === 'idle' || state === 'in_dt') return {};
+  if (state === 'after_repeal_dt') return { repealed: true };
+  if (ddText === undefined) return {};
+  if (ddText === '') return { repealed: true };
+  const date = parseRepealIsoDate(ddText);
+  if (date === undefined) return {};
+  return {
+    ...(date <= retrievedUtcDate ? { repealed: true as const } : {}),
+    repealedAt: date,
+  };
+}
+
+function detailRepealMetadata(
+  properties: readonly { code?: string | undefined; text?: string | undefined }[],
+  retrievedAt: string,
+): SfsRepealMetadata {
+  const retrievedUtcDate = retrievedAt.slice(0, 10);
+  const rawDate = optionalString(properties.find((x) => x.code === 'upphavd')?.text);
+  const rawBy = optionalString(properties.find((x) => x.code === 'upphnr')?.text);
+  const isoDate = rawDate === undefined ? undefined : parseRepealIsoDate(rawDate);
+  const repealedAt = isoDate ?? rawDate;
+  return {
+    ...(isoDate !== undefined && isoDate <= retrievedUtcDate ? { repealed: true as const } : {}),
+    ...(repealedAt === undefined ? {} : { repealedAt }),
+    ...(rawBy === undefined ? {} : { repealedBy: rawBy }),
+  };
+}
+
 function metadata(
   raw: z.infer<typeof wireDocument>,
   route: 'list' | 'status' = 'status',
+  retrievedAt?: string,
 ): z.infer<typeof documentMetadataSchema> {
   const id = recordDocumentId(raw.dok_id);
   const documentType = raw.doktyp ?? raw.typ;
+  const isSfs = documentType?.toLowerCase() === 'sfs';
   const preferred = route === 'list' ? raw.undertitel : raw.subtitel;
   const fallback = route === 'list' ? raw.subtitel : raw.undertitel;
   const subtitle = preferred?.trim() ? preferred : fallback?.trim() ? fallback : undefined;
@@ -621,11 +763,15 @@ function metadata(
     publicationStatus: raw.status,
     sourceUrl: raw.dokument_url_html
       ? sourceUrl(raw.dokument_url_html)
-      : `https://data.riksdagen.se/dokument/${id}`,
+      : sourceUrl(`/dokument/${id}`),
     statusUrl: documentStatusUrl(id),
     ...(raw.dokument_url_text ? { sourceTextUrl: sourceUrl(raw.dokument_url_text) } : {}),
-    ...(documentType?.toLowerCase() === 'sfs'
-      ? { versionKind: 'consolidated' as const, consolidationLabel: subtitle }
+    ...(isSfs ? { versionKind: 'consolidated' as const, consolidationLabel: subtitle } : {}),
+    ...(route === 'list' &&
+    isSfs &&
+    retrievedAt !== undefined &&
+    raw.sokdata?.statusrad !== undefined
+      ? parseStatusradRepeal(raw.sokdata.statusrad, retrievedAt)
       : {}),
   };
 }
@@ -745,7 +891,7 @@ export async function searchDocuments(
     throw schemaInvalid('Document search unexpectedly returned a missing response.');
   const root = loaded.data.dokumentlista;
   const { records, ...rowCounts } = validateSearch(root, request, remote.skip);
-  const items = records.map((row) => metadata(row, 'list'));
+  const items = records.map((row) => metadata(row, 'list', loaded.retrievedAt));
   const totalCount = root['@traffar'];
   const lastRow = Math.min(input.page * input.pageSize, SEARCH_ROW_WINDOW);
   const moreMatch =
@@ -855,6 +1001,7 @@ export async function loadDocumentStatus(
     metadata: {
       ...metadata(raw),
       chamberStatus: properties.find((x) => x.code === 'arendestatuskammaren')?.name,
+      ...(isSfs ? detailRepealMetadata(properties, loaded.retrievedAt) : {}),
     },
     decisions,
     reservations: (root.dokmotforslag?.motforslag ?? []).map((x) => ({

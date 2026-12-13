@@ -1,5 +1,6 @@
 /** @fileoverview CPU bounds for the raw-input format patterns on caller-sized input. @module tests/services/riksdag/normalize-pattern-timing */
 import { describe, expect, it } from 'vitest';
+import { parseStatusradRepeal } from '@/services/riksdag/documents.js';
 import { formatString, type InputFormat, normalizeReport } from '@/services/riksdag/normalize.js';
 
 /** Keyed by every `InputFormat`, so a new format fails the typecheck until it is timed here. */
@@ -46,6 +47,24 @@ const REPORT_SHAPES: Shape[] = [
   ['ASCII prefix run', (size) => `${'f'.repeat(size)}1`],
   ['folded prefix number run', (size) => `fou${'1'.repeat(size)}`],
   ['post-colon whitespace gap', (size) => `2024/25:${' '.repeat(size)}fou1`],
+  ...LINE_BREAK_SHAPES,
+];
+/** Adversarial HTML inputs for the SFS `sokdata.statusrad` single-pass scanner. */
+const STATUSRAD_SHAPES: Shape[] = [
+  ['repeated unclosed dt openers', (size) => '<dt>'.repeat(Math.ceil(size / 4)).slice(0, size)],
+  [
+    'repeated dt/dd pairs',
+    (size) => '<dt>Utfärdad</dt><dd>2020-01-01</dd>'.repeat(Math.ceil(size / 36)).slice(0, size),
+  ],
+  ['nested open angle brackets', (size) => `${'<'.repeat(size)}>`],
+  [
+    'overlapping repeal label prefixes',
+    (size) => `<dt>${'Författningen är '.repeat(Math.ceil(size / 17)).slice(0, size)}</dt>`,
+  ],
+  [
+    'huge gap between repeal dt and dd',
+    (size) => `<dt>Författningen är upphävd</dt>${' '.repeat(size)}<dd>2025-07-01</dd>`,
+  ],
   ...LINE_BREAK_SHAPES,
 ];
 
@@ -121,6 +140,17 @@ describe('format pattern CPU growth', () => {
             // A rejection is a timed outcome like an accepted key.
           }
         },
+        make,
+      );
+    },
+    0,
+  );
+  it.each(STATUSRAD_SHAPES)(
+    'keeps parseStatusradRepeal linear on %s across a 64x span',
+    (shape, make) => {
+      expectLinear(
+        `parseStatusradRepeal ${shape}`,
+        (value) => parseStatusradRepeal(value, '2026-12-13T13:00:00.000Z'),
         make,
       );
     },

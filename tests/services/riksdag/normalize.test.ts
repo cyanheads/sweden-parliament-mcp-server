@@ -557,6 +557,130 @@ describe('source record document IDs', () => {
   });
 });
 
+/** All 62 live pre-1912 historical SFS record IDs across all four published shapes. */
+const HISTORICAL_SFS_IDS = [
+  // Leading-zero number
+  'sfs-1686-0903',
+  'sfs-1757-0119',
+  'sfs-1810-0403',
+  'sfs-1810-0926',
+  // Number + space + part
+  'sfs-1723-1016 1',
+  'sfs-1736-0123 1',
+  'sfs-1736-0123 2',
+  // Number + page ref
+  'sfs-1827-60 s.1007',
+  'sfs-1828-79 s.1553',
+  'sfs-1829-49 s. 279',
+  'sfs-1834-30 s. 3',
+  'sfs-1844-50 s.2',
+  'sfs-1845-50 s.1',
+  'sfs-1848-61 s.2',
+  'sfs-1851-55 s.4',
+  'sfs-1855-82 s.1',
+  'sfs-1860-49 s. 3',
+  'sfs-1861-23 s.1',
+  'sfs-1861-29 s. 1',
+  'sfs-1863-83 s.6',
+  'sfs-1864-11 s. 101',
+  'sfs-1866-37 s.1',
+  'sfs-1867-9 s.7',
+  'sfs-1870-10 s. 1',
+  'sfs-1870-37 s.1',
+  'sfs-1872-55 s.2',
+  'sfs-1874-26 s.11',
+  'sfs-1880-48 s. 1',
+  'sfs-1884-13 s.2',
+  'sfs-1885-56 s.1',
+  'sfs-1891-35 s.1',
+  'sfs-1898-50 s.2',
+  'sfs-1898-64 s.10',
+  'sfs-1899-12 s.9',
+  'sfs-1900-63 s.25',
+  'sfs-1902-71 s.1',
+  'sfs-1904-12 s.3',
+  'sfs-1904-26 s.1',
+  'sfs-1904-48 s.1',
+  'sfs-1904-48s1',
+  'sfs-1904-60 s. 1',
+  'sfs-1905-31 s.1',
+  'sfs-1906-12 s. 1',
+  'sfs-1906-60 s. 1',
+  'sfs-1907-15 s.1',
+  'sfs-1907-36 s. 22',
+  'sfs-1908-128 s.1',
+  'sfs-1908-74 s.1',
+  'sfs-1909-24 s.1',
+  'sfs-1909-53 s. 7',
+  'sfs-1910-103 s.1',
+  'sfs-1910-30 s.1',
+  'sfs-1910-72 s.1',
+  'sfs-1911-53 s.1',
+  // Supplement (bih.)
+  'sfs-1878-bih. 56 s. 1',
+  'sfs-1883-bih. 39 s. 1',
+  'sfs-1895-bih. 10 s. 1',
+  'sfs-1895-bih. 52 s. 1',
+  'sfs-1899-bih. 25',
+  'sfs-1899-bih. 40 s. 3',
+  'sfs-1901-bih. 56 s. 1',
+  'sfs-1909-bih. 29 s.1',
+] as const;
+
+describe('historical SFS record IDs', () => {
+  it('admits all 62 live pre-1912 SFS IDs verbatim and idempotently', () => {
+    expect(HISTORICAL_SFS_IDS).toHaveLength(62);
+    for (const id of HISTORICAL_SFS_IDS) {
+      expect(canonicalRecordId(id), id).toBe(id);
+      expect(canonicalRecordId(` ${id.toUpperCase()}\n`), id).toBe(id);
+    }
+  });
+  it('keeps sfs-1904-48s1 and sfs-1904-48 s.1 distinct without normalizing spacing or dots', () => {
+    expect(canonicalRecordId('SFS-1904-48S1')).toBe('sfs-1904-48s1');
+    expect(canonicalRecordId('SFS-1904-48 S.1')).toBe('sfs-1904-48 s.1');
+    expect(canonicalRecordId('sfs-1904-48s1')).not.toBe(canonicalRecordId('sfs-1904-48 s.1'));
+  });
+  it.each([
+    ['N-series leading zero', 'sfs-N2026-07'],
+    ['empty tail', 'sfs-1900-'],
+    ['bare zero number', 'sfs-1900-0'],
+    ['bare zero part base', 'sfs-1900-0 1'],
+    ['leading zero part number', 'sfs-1736-0123 01'],
+    ['double space after number', 'sfs-1736-0123  1'],
+    ['double space in page ref', 'sfs-1904-48  s.1'],
+    ['double space after s.', 'sfs-1829-49 s.  279'],
+    ['double space in bih.', 'sfs-1901-bih.  56 s. 1'],
+    ['double space before s. in bih.', 'sfs-1901-bih. 56  s. 1'],
+    ['trailing dot on page ref', 'sfs-1904-48 s.'],
+    ['trailing dot on bih.', 'sfs-1899-bih. 25.'],
+    ['missing bih. number', 'sfs-1899-bih.'],
+    ['missing dot on bih', 'sfs-1899-bih 25'],
+    ['leading zero bih. number', 'sfs-1899-bih. 05'],
+    ['leading zero bih. page', 'sfs-1901-bih. 56 s. 01'],
+    ['leading zero page number', 'sfs-1904-48 s.01'],
+    ['path traversal', 'sfs-1900-../secret'],
+    ['slash in tail', 'sfs-1900-1/2'],
+    ['tab instead of space', 'sfs-1736-0123\t1'],
+    ['long-s non-ASCII in page ref', 'sfs-1904-48ſ1'],
+    ['non-ASCII letter in tail', 'sfs-1904-48 s.1ö'],
+    ['year starting with zero', 'sfs-0900-0119'],
+  ])('rejects malformed historical SFS ID with %s (%s)', (_, input) => {
+    expect(canonicalRecordId(input)).toBeUndefined();
+  });
+  it.each([
+    'sfs-1757-0119',
+    'sfs-1736-0123 1',
+    'sfs-1829-49 s. 279',
+    'sfs-1904-48s1',
+    'sfs-1904-48 s.1',
+    'sfs-1899-bih. 25',
+    'sfs-1909-bih. 29 s.1',
+    'sfs-1901-bih. 56 s. 1',
+  ])('keeps caller grammar narrower: normalizeDocumentId still rejects %j', (input) => {
+    expect(() => normalizeDocumentId(input)).toThrow('Invalid documentId');
+  });
+});
+
 /** Least per-call thread CPU time over several batches; a GC pause only ever adds time. */
 function leastCpuUs(run: () => void, calls: number): number {
   let least = Number.POSITIVE_INFINITY;
@@ -581,6 +705,13 @@ const RECORD_ID_SHAPES: [name: string, make: (size: number) => string][] = [
   ['vote-record number run', (size) => `H6190118-${'1'.repeat(size)}x`],
   ['SFS whitespace gap', (size) => `sfs${' '.repeat(size)}x`],
   ['SFS number run', (size) => `sfs-2000-${'1'.repeat(size)}x`],
+  ['historical SFS leading-zero run', (size) => `sfs-1757-${'0'.repeat(size)}x`],
+  ['historical SFS number run', (size) => `sfs-1904-${'1'.repeat(size)} s.1x`],
+  ['historical SFS bih number run', (size) => `sfs-1901-bih. ${'1'.repeat(size)} s. 1x`],
+  [
+    'historical SFS repeated s. segments',
+    (size) => `sfs-1904-48${' s. 1'.repeat(Math.ceil(size / 5)).slice(0, size)}x`,
+  ],
 ];
 
 describe('source record ID CPU growth', () => {

@@ -2603,13 +2603,13 @@ export const REFERENCE_TABLES: Readonly<Record<ReferenceTopic, readonly Referenc
       code: 'documentId',
       labelSv: 'Dokument-id',
       explanation:
-        'Copy the document ID from document search. Input matching is case-insensitive; every output field returns a document ID in one normalized spelling, ordinary IDs in uppercase (HC01FÖU1). Vote records linked from point-zero member votes have hyphenated IDs, also uppercase (H6190118-1). Document search also lists record IDs with one hyphen or underscore suffix (H3C120160205UR-FS, H4A4170517-1, GU0L39_5OOQ), which riksdag_get_document does not accept; read those from the row’s statusUrl or sourceUrl. A report designation is not a document ID.',
+        'Copy the document ID from document search. Input matching is case-insensitive; every output field returns a document ID in one normalized spelling, ordinary IDs in uppercase (HC01FÖU1). Vote records linked from point-zero member votes have hyphenated IDs, also uppercase (H6190118-1). Document search also lists record IDs with one hyphen or underscore suffix (H3C120160205UR-FS, H4A4170517-1, GU0L39_5OOQ) and pre-1912 historical SFS record IDs (leading-zero numbers like sfs-1757-0119, part numbers like sfs-1736-0123 1, page references like sfs-1904-48s1 or sfs-1904-48 s.1, and bih. supplements like sfs-1899-bih. 25 or sfs-1901-bih. 56 s. 1), which riksdag_get_document does not accept; read those from the row’s percent-encoded statusUrl or sourceUrl (some 21-char bih. supplement IDs return 404 upstream). A report designation is not a document ID.',
     },
     {
       code: 'sfs',
       labelSv: 'SFS-nummer',
       explanation:
-        'sfs-2000-100, SFS 2000:100 and 2000:100 resolve to sfs-2000-100; N-prefixed numbers sfs-N2026-7, SFS N2026:7 and N2026:7 resolve to sfs-N2026-7. Published text is consolidated, not a point-in-time legal version.',
+        'sfs-2000-100, SFS 2000:100 and 2000:100 resolve to sfs-2000-100; N-prefixed numbers sfs-N2026-7, SFS N2026:7 and N2026:7 resolve to sfs-N2026-7. Document search also lists pre-1912 historical SFS record IDs (leading-zero numbers like sfs-1757-0119, part numbers like sfs-1736-0123 1, page references like sfs-1904-48s1 or sfs-1904-48 s.1, and bih. supplements like sfs-1899-bih. 25 or sfs-1901-bih. 56 s. 1), which riksdag_get_document does not accept; read those from their percent-encoded statusUrl or sourceUrl (some 21-char bih. supplement IDs return 404 upstream). Published text is consolidated, not a point-in-time legal version.',
     },
     {
       code: 'report',
@@ -2665,7 +2665,7 @@ export const REFERENCE_TABLES: Readonly<Record<ReferenceTopic, readonly Referenc
       code: 'sfs',
       labelSv: 'Konsoliderad SFS',
       explanation:
-        'Consolidated published text; not an as-enacted or point-in-time legal version. Text can include future effective or repeal provisions and repeated section numbers; publication is not proof every printed provision is effective today.',
+        'Consolidated published text; not an as-enacted or point-in-time legal version. Text can include future effective or repeal provisions and repeated section numbers; publication is not proof every printed provision is effective today. SFS metadata exposes optional repealed, repealedAt, and repealedBy with zero extra upstream requests (search parses sokdata.statusrad for repealed/repealedAt; detail parses dokuppgift upphavd/upphnr and emits effective, scheduled, or neutral repeal notices beside the consolidation notice on every section selection, including text continuations). repealed: true is set only when repeal is effective on or before the UTC retrieval date (or undated in search statusrad); a future repealedAt omits repealed and emits a scheduled-repeal notice, and absent repeal fields do not establish that a statute is in force.',
     },
     {
       code: 'snapshot',

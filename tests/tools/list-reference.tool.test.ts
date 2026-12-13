@@ -182,6 +182,25 @@ describe('riksdag_list_reference', () => {
     expect(votes).toMatch(/^Main votes begin in 2002\/03;/);
     expect(votes).not.toContain('1993/94');
   });
+  it('documents historical SFS record IDs and SFS repeal metadata semantics', async () => {
+    const identifiers = await listReference.handler(
+      listReference.input.parse({ topic: 'identifiers' }),
+      createMockContext(),
+    );
+    for (const code of ['documentId', 'sfs']) {
+      const text = identifiers.entries.find((entry) => entry.code === code)?.explanation ?? '';
+      expect(text, code).toContain('sfs-1757-0119');
+      expect(text, code).toContain('sfs-1901-bih. 56 s. 1');
+      expect(text, code).toContain('percent-encoded statusUrl or sourceUrl');
+    }
+    const coverage = await listReference.handler(
+      listReference.input.parse({ topic: 'coverage' }),
+      createMockContext(),
+    );
+    const sfsCoverage = coverage.entries.find((entry) => entry.code === 'sfs')?.explanation ?? '';
+    expect(sfsCoverage).toContain('repealed, repealedAt, and repealedBy');
+    expect(sfsCoverage).toContain('absent repeal fields do not establish');
+  });
   it('retains distinct document subtype values and source series leading zeros', async () => {
     const entries = [];
     let input = listReference.input.parse({ topic: 'document_types', limit: 100 });
