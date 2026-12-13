@@ -128,42 +128,122 @@ describe('member tool inputs', () => {
       getRiksdagService().dispose();
     }
   });
-  it.each(['Pal%', '_alme', 'Sydow,B', '%'])(
-    'rejects familyNamePrefix %s as invalid_filter before HTTP',
-    async (familyNamePrefix) => {
-      const network = vi.fn<typeof fetch>();
+  it('keeps familyNamePrefix as an optional plain string schema with no pattern', () => {
+    const schema = riksdagSearchMembers.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as {
+      properties: { familyNamePrefix: { type?: string; pattern?: string } };
+      required?: string[];
+    };
+    expect(schema.properties.familyNamePrefix.type).toBe('string');
+    expect(schema.properties.familyNamePrefix.pattern).toBeUndefined();
+    expect(schema.required ?? []).not.toContain('familyNamePrefix');
+  });
+  it.each([
+    ['Palme', 'Palme'],
+    ['Åkesson', 'Åkesson'],
+    ['Sydow', 'Sydow'],
+    ["O'Brien", "O'Brien"],
+    ['von ', 'von'],
+    ['A-B', 'A-B'],
+    ['St.', 'St.'],
+    ['A\u030akesson', 'Åkesson'],
+    ['', null],
+    ['   ', null],
+  ] as const)(
+    'preserves valid familyNamePrefix %j transformations and sends enamn=%j upstream',
+    async (familyNamePrefix, expectedEnamn) => {
+      const network = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () => Response.json(registerPayload([])));
       initRiksdagService({ fetch: network });
       try {
         const result = await runToolContract(riksdagSearchMembers, {
           register: 'all',
           familyNamePrefix,
         });
-        expect(result).toMatchObject({
-          isError: true,
-          structuredContent: {
-            error: {
-              code: JsonRpcErrorCode.ValidationError,
-              message: 'familyNamePrefix cannot contain %, _ or a comma.',
-              data: {
-                reason: 'invalid_filter',
-                field: 'familyNamePrefix',
-                recovery: { hint: expect.stringContaining('nameContains') },
-              },
-            },
-          },
-        });
+        expect(result.isError).not.toBe(true);
+        expect(network).toHaveBeenCalledTimes(1);
+        const sent = new URL(String(network.mock.calls[0]?.[0])).searchParams.get('enamn');
+        expect(sent).toBe(expectedEnamn);
+        const query = JSON.parse(
+          (result.structuredContent as { effectiveQuery: string }).effectiveQuery,
+        ) as { familyNamePrefix?: string };
+        expect(query.familyNamePrefix).toBe(expectedEnamn ?? undefined);
         const text = result.content
           .filter((block) => block.type === 'text')
           .map((block) => block.text)
           .join('\n');
-        expect(text).toContain('familyNamePrefix cannot contain');
-        expect(text).toContain('nameContains');
-        expect(network).not.toHaveBeenCalled();
+        if (expectedEnamn === null) expect(text).not.toContain('familyNamePrefix');
+        else expect(text).toContain(expectedEnamn);
       } finally {
         getRiksdagService().dispose();
       }
     },
   );
+  it.each([
+    'Pal%',
+    '_alme',
+    'Sydow,B',
+    '%',
+    '[AE]',
+    '[E]milsson',
+    'Emil[s]son',
+    '[^A]',
+    '[A-C]',
+    '[',
+    ']',
+    '*',
+    'A*son',
+    ' [AE] ',
+    '"',
+    ';',
+    '<',
+    '>',
+    'Emil<sson',
+    'Emil"sson',
+    'Emil;sson',
+    'Emil>sson',
+  ])('rejects familyNamePrefix %j as invalid_filter before HTTP', async (familyNamePrefix) => {
+    const expectedMessage = 'familyNamePrefix cannot contain %, _, *, [, ], ", ;, <, > or a comma.';
+    expect(riksdagSearchMembers.input.safeParse({ familyNamePrefix }).success).toBe(true);
+    const network = vi.fn<typeof fetch>();
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract(riksdagSearchMembers, {
+        register: 'all',
+        familyNamePrefix,
+      });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: expectedMessage,
+            data: {
+              reason: 'invalid_filter',
+              field: 'familyNamePrefix',
+              recovery: {
+                hint: expect.stringMatching(/familyNamePrefix.*nameContains/),
+              },
+            },
+          },
+        },
+      });
+      const text = result.content
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n');
+      expect(text).toContain(
+        'Error: familyNamePrefix cannot contain %, \\_, \\*, \\[, \\], ", ;, <, > or a comma.',
+      );
+      expect(text).toContain('familyNamePrefix');
+      expect(text).toContain('nameContains');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      getRiksdagService().dispose();
+    }
+  });
   it('rejects a malformed memberId at the schema with the format message on both surfaces', async () => {
     const message = 'Invalid memberId; use riksdag_list_reference to check its format or code.';
     const network = vi.fn<typeof fetch>();

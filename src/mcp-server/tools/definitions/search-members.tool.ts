@@ -36,7 +36,7 @@ const argsSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Family-name prefix matched by the source in either register: the start of its sort name (Family,Given, so von Sydow sorts as Sydow), ignoring case but not accents, with V and W treated alike. Cannot contain %, _ or a comma.',
+      'Family-name prefix matched by the source in either register: the start of its sort name (Family,Given, so von Sydow sorts as Sydow), ignoring case but not accents, with V and W treated alike. Cannot contain %, _, *, [, ], ", ;, <, > or a comma.',
     ),
   party: z
     .string()
@@ -105,7 +105,7 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Unknown party, committee or constituency code, punctuation-only nameContains, or a familyNamePrefix containing %, _ or a comma.',
+      when: 'Unknown party, committee or constituency code, punctuation-only nameContains, or a familyNamePrefix containing %, _, *, [, ], ", ;, <, > or a comma.',
       recovery:
         'Use riksdag_list_reference to check codes and identifier formats, then retry the same tool with corrected filters.',
       thrownBy: 'service',
@@ -166,14 +166,18 @@ export const riksdagSearchMembers = tool('riksdag_search_members', {
       committeeInput = optionalString(input.committee),
       constituencyInput = optionalString(input.constituency),
       familyNamePrefix = optionalString(input.familyNamePrefix)?.normalize('NFC');
-    // The source reads % and _ as wildcards and a comma as the start of the given name.
-    if (familyNamePrefix !== undefined && /[%_,]/.test(familyNamePrefix))
-      throw ctx.fail('invalid_filter', 'familyNamePrefix cannot contain %, _ or a comma.', {
-        field: 'familyNamePrefix',
-        recovery: {
-          hint: 'Retry riksdag_search_members with familyNamePrefix set to the leading letters of the family name only, or use nameContains to match any part of a name.',
+    // The source expands %, _, *, [ and ] as wildcards, reads a comma as the start of the given name, and strips ", ;, < and > (or drops the body on <letter).
+    if (familyNamePrefix !== undefined && /[%_,*[\]";<>]/.test(familyNamePrefix))
+      throw ctx.fail(
+        'invalid_filter',
+        'familyNamePrefix cannot contain %, _, *, [, ], ", ;, <, > or a comma.',
+        {
+          field: 'familyNamePrefix',
+          recovery: {
+            hint: 'Retry riksdag_search_members with familyNamePrefix set to the leading letters of the family name only, or use nameContains to match any part of a name.',
+          },
         },
-      });
+      );
     const filters = {
       register: input.register,
       committee: committeeInput
