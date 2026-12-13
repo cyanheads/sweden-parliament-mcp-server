@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-13
+
+Admit pre-1912 SFS IDs, surface SFS repeal status, fix speech sourceSpeechId matching and narrowed follow-ups, reject additional familyNamePrefix wildcards and stripped characters, and update vote join guidance.
+
 ## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-12-10
 
 Speech searches reuse prepared results, and vote and member records follow consistent identifiers and service classifications.
