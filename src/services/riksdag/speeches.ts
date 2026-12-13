@@ -257,11 +257,25 @@ function sameSpeech(a: SpeechCopy, b: SpeechCopy): boolean {
   );
 }
 
-/** Plain string order of source UUIDs, an absent UUID last. */
+/** Case-insensitive comparison key for source speech UUIDs. */
+function sourceSpeechIdKey(value: string): string {
+  return value.toUpperCase();
+}
+
+/** Whether two optional source UUIDs name the same speech, ignoring case; absent values never match. */
+export function sameSourceSpeechId(a: string | undefined, b: string | undefined): boolean {
+  return a !== undefined && b !== undefined && sourceSpeechIdKey(a) === sourceSpeechIdKey(b);
+}
+
+/** Case-insensitive string order of source UUIDs (source spelling breaks ties), an absent UUID last. */
 function bySourceSpeechId(a: Speech, b: Speech): number {
   const [left, right] = [a.sourceSpeechId, b.sourceSpeechId];
   if (left === right) return 0;
-  return left === undefined ? 1 : right === undefined || left < right ? -1 : 1;
+  if (left === undefined) return 1;
+  if (right === undefined) return -1;
+  const [leftKey, rightKey] = [sourceSpeechIdKey(left), sourceSpeechIdKey(right)];
+  if (leftKey !== rightKey) return leftKey < rightKey ? -1 : 1;
+  return left < right ? -1 : 1;
 }
 
 /**
@@ -289,7 +303,11 @@ function distinctSpeeches(copies: SpeechCopy[]): { speeches: SpeechCopy[]; unlin
         record: { ...speech.record, relatedDocumentId: copy.record.relatedDocumentId },
       };
   }
-  const sourceIds = new Set(kept.map(({ record }) => record.sourceSpeechId));
+  const sourceIds = new Set(
+    kept.map(({ record }) =>
+      record.sourceSpeechId === undefined ? undefined : sourceSpeechIdKey(record.sourceSpeechId),
+    ),
+  );
   if (kept.length > 1 && (sourceIds.has(undefined) || sourceIds.size < kept.length))
     throw schemaInvalid('The source returned conflicting records under one speech retrieval ID.');
   const unlinkedCount = kept.reduce(
@@ -370,6 +388,7 @@ function validateList(data: z.output<typeof listSchema>, filters: SpeechFilters)
 export interface PreparedSpeechList {
   readonly collapsedCount: number;
   readonly isSharedSpeechId: (id: string) => boolean;
+  readonly narrowedUpstream: boolean;
   readonly records: readonly Readonly<Speech>[];
   readonly revision: string;
   readonly unlinkedCount: number;
@@ -402,6 +421,7 @@ async function prepareList(wire: z.output<typeof listSchema>, filters: SpeechFil
     unlinkedCount,
     revision,
     isSharedSpeechId: sharedSpeechIds.has.bind(sharedSpeechIds),
+    narrowedUpstream: Boolean(filters.memberId || filters.party || filters.speechType === 'speech'),
   });
   return { data, sizeBytes: sizeBytes + retainedStringBytes(revision) };
 }

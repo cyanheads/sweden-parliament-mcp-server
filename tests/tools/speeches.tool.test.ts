@@ -60,6 +60,11 @@ describe('speech schema emission', () => {
     for (const value of ['', '  ', ...valid]) expect(regex.test(value), value).toBe(true);
     for (const value of invalid) expect(regex.test(value), value).toBe(false);
   });
+  it('emits sourceSpeechId without a JSON Schema pattern in tools/list', () => {
+    const sourceSpeechId = emitted(riksdagSearchSpeeches.input, 'input').properties?.sourceSpeechId;
+    expect(sourceSpeechId).toMatchObject({ type: 'string' });
+    expect(sourceSpeechId).not.toHaveProperty('pattern');
+  });
 });
 
 describe('speech input contract', () => {

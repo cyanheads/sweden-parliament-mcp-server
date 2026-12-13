@@ -32,6 +32,7 @@ import {
   loadSpeechDetail,
   type Speech,
   type SpeechDetail,
+  sameSourceSpeechId,
   speechSchema,
 } from '../../../services/riksdag/speeches.js';
 import { assertRevision, codePointLength, revisionOf } from '../../../services/riksdag/text.js';
@@ -253,7 +254,8 @@ function transient(error: unknown): error is McpError {
 
 /**
  * A search row before hydration, with the get call that reads its text; `selected` adds the row's
- * sourceSpeechId, which get mode needs once several speeches share the speechId.
+ * sourceSpeechId, which get mode needs once several speeches share the speechId or an upstream
+ * filter could hide a sibling speech on the detail route.
  */
 function deferredItem(row: Speech, selected: boolean): Item {
   return {
@@ -268,13 +270,14 @@ function deferredItem(row: Speech, selected: boolean): Item {
 /**
  * Hydrates one search row with its first text page. The row keeps its own metadata; the detail
  * supplies only text fields. A lone detail record serves a row whose speechId no other candidate
- * shares; otherwise only the record carrying the row's sourceSpeechId does, so a row never shows a
- * sibling speech's text. A transient detail failure becomes an explicit item state.
+ * shares; otherwise only the record carrying the row's sourceSpeechId does (ignoring case), so a
+ * row never shows a sibling speech's text. A transient detail failure becomes an explicit item
+ * state whose follow-up carries sourceSpeechId when shared or upstream-narrowed.
  */
 async function hydrated(
   service: RiksdagService,
   row: Speech,
-  shared: boolean,
+  { shared, narrowedUpstream }: { narrowedUpstream: boolean; shared: boolean },
   enrichment: SuccessEnrichment,
   budget: ToolBudget,
 ): Promise<Item> {
@@ -283,7 +286,7 @@ async function hydrated(
     const detail = await loadSpeechDetail(service, budget, row.speechId, (records) =>
       records.length === 1 && !shared
         ? records[0]
-        : records.find((record) => record.sourceSpeechId === row.sourceSpeechId),
+        : records.find((record) => sameSourceSpeechId(record.sourceSpeechId, row.sourceSpeechId)),
     );
     if (!detail.found)
       return {
@@ -294,7 +297,7 @@ async function hydrated(
     return await detailPage(
       row,
       detail,
-      { offset: 0, sourceSpeechId: selected ? row.sourceSpeechId : undefined },
+      { offset: 0, sourceSpeechId: selected ? detail.record.sourceSpeechId : undefined },
       enrichment,
       budget,
     );
@@ -302,7 +305,7 @@ async function hydrated(
     budget.check();
     if (!transient(error)) throw error;
     return {
-      ...deferredItem(row, shared),
+      ...deferredItem(row, shared || narrowedUpstream),
       textState: 'failed',
       textFailure: {
         code: error.code,
@@ -461,7 +464,8 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
         speechId,
         sourceSpeechId === undefined
           ? undefined
-          : (records) => records.find((record) => record.sourceSpeechId === sourceSpeechId),
+          : (records) =>
+              records.find((record) => sameSourceSpeechId(record.sourceSpeechId, sourceSpeechId)),
       );
       const enrichment: SuccessEnrichment = {
         effectiveQuery: effectiveQuery(filters),
@@ -491,7 +495,7 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
           offset: filters.textOffset,
           length: input.textLength,
           expectedRevision: optionalString(input.revision),
-          sourceSpeechId,
+          sourceSpeechId: sourceSpeechId === undefined ? undefined : loaded.record.sourceSpeechId,
         },
         enrichment,
         budget,
@@ -518,7 +522,7 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     };
     const tokens = heading ? normalizeTokens(heading) : [];
     const loaded = await loadSpeechCandidates(service, budget, filters);
-    const { revision, isSharedSpeechId } = loaded;
+    const { revision, isSharedSpeechId, narrowedUpstream } = loaded;
     assertRevision(optionalString(input.revision), revision);
     const page: Readonly<Speech>[] = [];
     const sharedIds = new Set<string>();
@@ -570,8 +574,14 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
     for (const [index, row] of page.entries())
       items.push(
         index < filters.textCount
-          ? await hydrated(service, row, isSharedSpeechId(row.speechId), enrichment, budget)
-          : deferredItem(row, isSharedSpeechId(row.speechId)),
+          ? await hydrated(
+              service,
+              row,
+              { shared: isSharedSpeechId(row.speechId), narrowedUpstream },
+              enrichment,
+              budget,
+            )
+          : deferredItem(row, isSharedSpeechId(row.speechId) || narrowedUpstream),
       );
     const hasMore = filters.offset + items.length < totalCount;
     budget.check();

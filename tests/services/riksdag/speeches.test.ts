@@ -6,6 +6,7 @@ import {
   loadSpeechCandidates,
   loadSpeechDetail,
   type Speech,
+  sameSourceSpeechId,
   speechSchema,
 } from '@/services/riksdag/speeches.js';
 import { htmlToMarkdown } from '@/services/riksdag/text.js';
@@ -461,7 +462,77 @@ describe('speech endpoint contracts', () => {
     },
   );
   it.each([
+    ['unfiltered session', {}, false],
+    ['memberId', { memberId: '0001' }, true],
+    ['party', { party: 'S' }, true],
+    ['speechType speech', { speechType: 'speech' as const }, true],
+  ])(
+    'reports narrowedUpstream=%s for %s and preserves it on cache hit',
+    async (_label, extra, expected) => {
+      const network = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () =>
+          Response.json({ anforandelista: { '@antal': '1', anforande: speechRow() } }),
+        );
+      const service = new RiksdagService({ fetch: network });
+      using budget = createToolBudget();
+      try {
+        const first = await loadSpeechCandidates(service, budget, { ...filters, ...extra });
+        const warm = await loadSpeechCandidates(service, budget, { ...filters, ...extra });
+        expect(first.narrowedUpstream).toBe(expected);
+        expect(warm.narrowedUpstream).toBe(expected);
+        expect(network).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+  it('compares sourceSpeechId case-insensitively and never matches absent values', () => {
+    expect(sameSourceSpeechId('8CFCD698-C1D3', '8cfcd698-c1d3')).toBe(true);
+    expect(sameSourceSpeechId('8CFCD698-C1D3', '8CFCD698-C1D3')).toBe(true);
+    expect(sameSourceSpeechId('8CFCD698-C1D3', 'F00A5EE3-312D')).toBe(false);
+    expect(sameSourceSpeechId(undefined, undefined)).toBe(false);
+    expect(sameSourceSpeechId(undefined, '8CFCD698-C1D3')).toBe(false);
+    expect(sameSourceSpeechId('8CFCD698-C1D3', undefined)).toBe(false);
+  });
+  it('orders distinct speeches case-insensitively by source UUID in either row order', async () => {
+    const [own, other] = sharedRows(2);
+    const rows = [
+      { ...own!, anforande_id: 'aa000002-4b1d-4a2e-9c3f-0e5d1f2a3b4c' },
+      { ...other!, anforande_id: 'BB000002-4b1d-4a2e-9c3f-0e5d1f2a3b4c' },
+    ];
+    const [inOrder, reversed] = await Promise.all([
+      loadList('2', rows),
+      loadList('2', [...rows].reverse()),
+    ]);
+    expect(inOrder.records.map((record) => record.sourceSpeechId)).toEqual([
+      'aa000002-4b1d-4a2e-9c3f-0e5d1f2a3b4c',
+      'BB000002-4b1d-4a2e-9c3f-0e5d1f2a3b4c',
+    ]);
+    expect(reversed.records).toEqual(inOrder.records);
+    expect(reversed.revision).toBe(inOrder.revision);
+  });
+  it('collapses identical copies whose source UUIDs differ only in case deterministically', async () => {
+    const upper = '1A000001-4B1D-4A2E-9C3F-0E5D1F2A3B4C';
+    const lower = upper.toLowerCase();
+    const rows = [
+      { ...speechRow(1), anforande_id: lower },
+      { ...speechRow(1), anforande_id: upper },
+    ];
+    const [lowerFirst, upperFirst] = await Promise.all([
+      loadList('2', rows),
+      loadList('2', [...rows].reverse()),
+    ]);
+    expect(lowerFirst.collapsedCount).toBe(1);
+    expect(lowerFirst.records).toMatchObject([{ sourceSpeechId: upper }]);
+    expect(upperFirst.records).toEqual(lowerFirst.records);
+  });
+  it.each([
     ['share a source UUID', { anforande_id: duplicateUuids(1).lowest }],
+    [
+      'share a source UUID differing only in case',
+      { anforande_id: duplicateUuids(1).lowest.toUpperCase() },
+    ],
     ['share a source UUID but link different documents', { rel_dok_id: 'HC01KU2' }],
     ['lack a source UUID on one copy', { anforande_id: undefined }],
   ])('rejects distinct copies that %s, before caching', async (_case, change) => {
@@ -697,6 +768,37 @@ describe('doubled speech detail', () => {
       text: htmlToMarkdown(body),
     });
     expect(outcomes[1]).toMatchObject({ found: false, sourceSpeechIds: [lowest] });
+    expect(requests).toBe(1);
+  });
+  it('rejects distinct detail copies whose source UUIDs differ only in case, before caching', async () => {
+    const [first, second] = doubled();
+    const colliding = [
+      { ...first!, anforande_id: duplicateUuids(1).lowest.toUpperCase() },
+      { ...second!, anforande_id: duplicateUuids(1).lowest.toLowerCase(), talare: 'Other Speaker' },
+    ];
+    const { outcomes, requests } = await loadTwice(speechXml(colliding));
+    for (const outcome of outcomes)
+      expect(outcome).toMatchObject({
+        message: 'The source returned conflicting records under one speech retrieval ID.',
+        data: { reason: 'upstream_schema_invalid', retryable: false },
+      });
+    expect(requests).toBe(2);
+  });
+  it('orders distinct detail copies case-insensitively in ambiguous_speech_id and miss guidance', async () => {
+    const [first, second] = doubled();
+    const lowerA = 'aa000001-4b1d-4a2e-9c3f-0e5d1f2a3b4c';
+    const upperB = 'BB000001-4b1d-4a2e-9c3f-0e5d1f2a3b4c';
+    const records = [
+      { ...second!, anforande_id: upperB, talare: 'Other Speaker' },
+      { ...first!, anforande_id: lowerA },
+    ];
+    const { outcomes, requests } = await loadEach(speechXml(records), [undefined, 'absent-uuid']);
+    expect(outcomes[0]).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `The source lists 2 distinct speeches under speechId HC091-1; sourceSpeechId selects one: ${lowerA}, ${upperB}.`,
+      data: { reason: 'ambiguous_speech_id', retryable: false },
+    });
+    expect(outcomes[1]).toMatchObject({ found: false, sourceSpeechIds: [lowerA, upperB] });
     expect(requests).toBe(1);
   });
   it.each([false, true])(

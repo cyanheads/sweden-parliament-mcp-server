@@ -37,3 +37,24 @@ export function sharedDetail(
     speechXml(rows.map((row, index) => xmlDetailRecord(row, bodies[index]!))),
   );
 }
+
+/**
+ * Two distinct speeches under one retrieval ID for the same member and party, differing by reply
+ * flag: the non-reply (`replik: 'N'`) carries the lower source UUID and the reply (`replik: 'Y'`)
+ * carries the higher, so `speechType: 'speech'` (`anftyp=Nej`) lists only the non-reply while the
+ * detail route still holds both.
+ */
+export function sharedReplyRows(number: number, highestFirst = false) {
+  const { lowest, highest } = sharedUuids(number);
+  const rows = [
+    { ...speechRow(number), anforande_id: lowest, replik: 'N' },
+    {
+      ...speechRow(number),
+      anforande_id: highest,
+      talare: 'Synthetic Speaker replik',
+      avsnittsrubrik: 'Åtgärder för miljön — replik',
+      replik: 'Y',
+    },
+  ];
+  return highestFirst ? rows.reverse() : rows;
+}

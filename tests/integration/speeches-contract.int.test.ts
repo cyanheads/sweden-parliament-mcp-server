@@ -10,6 +10,7 @@ import { speechSchema } from '@/services/riksdag/speeches.js';
 import { continuationArgs } from '../services/riksdag/continuation-fixtures.js';
 import {
   sharedDetail,
+  sharedReplyRows,
   sharedRows,
   sharedUuids,
 } from '../services/riksdag/shared-speech-fixtures.js';
@@ -1367,28 +1368,185 @@ describe('speech continuations without a shared speechId', () => {
       notices: [],
     });
   });
-  it('keeps the get call of a member-filtered row whose detail holds several speeches', async () => {
-    const [own] = sharedRows(1);
-    const network = vi
-      .fn<typeof fetch>()
-      .mockImplementation(async (url) =>
-        String(url).includes('anforandelista')
-          ? Response.json({ anforandelista: { '@antal': '1', anforande: own } })
-          : sharedDetail(sharedRows(1), ['<p>Own</p>', '<p>Other</p>']),
+  it.each([
+    ['headingContains', { headingContains: 'miljön' }],
+    ['relatedDocumentId', { relatedDocumentId: 'HC01KU1' }],
+  ] as const)(
+    'keeps local-filter-only (%s) deferred and failed get calls without sourceSpeechId',
+    async (_label, localFilter) => {
+      vi.useFakeTimers();
+      const ready = Promise.withResolvers<void>();
+      const row = { ...speechRow(1), rel_dok_id: 'HC01KU1' };
+      const network = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        if (String(url).includes('anforandelista'))
+          return Response.json({ anforandelista: { '@antal': '1', anforande: row } });
+        ready.resolve();
+        return new Response('', { status: 503 });
+      });
+      initRiksdagService({ fetch: network });
+      const deferred = success(
+        await runToolContract(riksdagSearchSpeeches, {
+          session: '2024/25',
+          ...localFilter,
+          textCount: 0,
+        }),
       );
-    initRiksdagService({ fetch: network });
-    const result = await runToolContract(riksdagSearchSpeeches, {
-      session: '2024/25',
-      memberId: '0001',
-      textCount: 0,
+      expect(JSON.stringify(deferred.items?.[0]?.nextTextCall)).toBe(
+        '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
+      );
+      const pending = runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        ...localFilter,
+        textCount: 1,
+      });
+      await ready.promise;
+      await vi.advanceTimersByTimeAsync(500);
+      const failed = success(await pending);
+      expect(failed.items?.[0]?.textState).toBe('failed');
+      expect(JSON.stringify(failed.items?.[0]?.nextTextCall)).toBe(
+        '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
+      );
+    },
+  );
+  it.each([
+    ['memberId', { memberId: '0001' }, () => sharedRows(1)],
+    ['party', { party: 'S' }, () => sharedRows(1)],
+    ['speechType: speech', { speechType: 'speech' as const }, () => sharedReplyRows(1)],
+  ] as const)(
+    'includes sourceSpeechId in the deferred and failed get calls of a %s-filtered row whose detail holds several speeches',
+    async (_label, filter, makeRows) => {
+      vi.useFakeTimers();
+      const rows = makeRows();
+      const own = rows[0]!;
+      let detailAttempts = 0;
+      const network = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        if (String(url).includes('anforandelista'))
+          return Response.json({ anforandelista: { '@antal': '1', anforande: own } });
+        return sharedDetail(rows, ['<p>Own</p>', '<p>Other</p>']);
+      });
+      initRiksdagService({ fetch: network });
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        ...filter,
+        textCount: 0,
+      });
+      const page = success(result);
+      expect(page).toMatchObject({ candidateCount: 1, totalCount: 1 });
+      expect(JSON.stringify(page.items?.[0]?.nextTextCall)).toBe(
+        JSON.stringify({
+          toolName: 'riksdag_search_speeches',
+          args: { mode: 'get', speechId: 'HC091-1', sourceSpeechId: own.anforande_id },
+        }),
+      );
+      expect(z.object(successEnrichment).parse(result.structuredContent).notices).toHaveLength(1);
+      expect(network).toHaveBeenCalledTimes(1);
+      const read = await followed(page.items?.[0]?.nextTextCall);
+      expect(read).toMatchObject({
+        found: true,
+        speechId: 'HC091-1',
+        item: { sourceSpeechId: own.anforande_id, textState: 'included', text: 'Own' },
+      });
+      expect(network).toHaveBeenCalledTimes(2);
+
+      const retryReady = Promise.withResolvers<void>();
+      const retryNetwork = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        if (String(url).includes('anforandelista'))
+          return Response.json({ anforandelista: { '@antal': '1', anforande: own } });
+        retryReady.resolve();
+        if (++detailAttempts <= 2) return new Response('', { status: 503 });
+        return sharedDetail(rows, ['<p>Own after retry</p>', '<p>Other</p>']);
+      });
+      initRiksdagService({ fetch: retryNetwork });
+      const pending = runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        ...filter,
+        textCount: 1,
+      });
+      await retryReady.promise;
+      await vi.advanceTimersByTimeAsync(500);
+      const failed = success(await pending);
+      expect(failed.items?.[0]).toMatchObject({
+        textState: 'failed',
+        nextTextCall: {
+          toolName: 'riksdag_search_speeches',
+          args: { mode: 'get', speechId: 'HC091-1', sourceSpeechId: own.anforande_id },
+        },
+      });
+      const retried = await followed(failed.items?.[0]?.nextTextCall);
+      expect(retried.item).toMatchObject({
+        sourceSpeechId: own.anforande_id,
+        textState: 'included',
+        text: 'Own after retry',
+      });
+    },
+  );
+  it('omits sourceSpeechId on upstream-filtered deferred and failed items whose row lacks one, and keeps single-record hydrated items unchanged', async () => {
+    vi.useFakeTimers();
+    const ready = Promise.withResolvers<void>();
+    const noUuidRow = { ...speechRow(1), anforande_id: '' };
+    const withUuidRow = speechRow(2);
+    const body = 'Å😀x'.repeat(3000);
+    let failFirst = true;
+    initRiksdagService({
+      fetch: async (url) => {
+        if (String(url).includes('anforandelista'))
+          return Response.json({
+            anforandelista: { '@antal': '2', anforande: [noUuidRow, withUuidRow] },
+          });
+        if (String(url).includes('HC091-1.json')) {
+          ready.resolve();
+          if (failFirst) return new Response('', { status: 503 });
+          return new Response('', { status: 404 });
+        }
+        return Response.json({ anforande: { ...withUuidRow, anforandetext: `<p>${body}</p>` } });
+      },
     });
-    const page = success(result);
-    expect(page).toMatchObject({ candidateCount: 1, totalCount: 1 });
-    expect(JSON.stringify(page.items?.[0]?.nextTextCall)).toBe(
+    const deferred = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        memberId: '0001',
+        textCount: 0,
+      }),
+    );
+    expect(JSON.stringify(deferred.items?.[0]?.nextTextCall)).toBe(
       '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
     );
-    expect(z.object(successEnrichment).parse(result.structuredContent).notices).toHaveLength(1);
-    expect(network).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(deferred.items?.[1]?.nextTextCall)).toBe(
+      '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-2","sourceSpeechId":"synthetic-uuid-2"}}',
+    );
+    const pendingFailed = runToolContract(riksdagSearchSpeeches, {
+      session: '2024/25',
+      memberId: '0001',
+      textCount: 2,
+    });
+    await ready.promise;
+    await vi.advanceTimersByTimeAsync(500);
+    const hydratedPage = success(await pendingFailed);
+    expect(hydratedPage.items?.[0]?.textState).toBe('failed');
+    expect(JSON.stringify(hydratedPage.items?.[0]?.nextTextCall)).toBe(
+      '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
+    );
+    // Single-record hydrated item on upstream-filtered search keeps its unqualified nextTextCall.
+    expect(hydratedPage.items?.[1]?.textState).toBe('included');
+    expect(hydratedPage.items?.[1]?.nextTextCall?.args).toEqual({
+      mode: 'get',
+      speechId: 'HC091-2',
+      textOffset: 8000,
+      revision: hydratedPage.items?.[1]?.textRevision,
+    });
+    // Single-record unavailable (404) hydrated item omits sourceSpeechId as before.
+    failFirst = false;
+    const unavailablePage = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        memberId: '0001',
+        textCount: 1,
+      }),
+    );
+    expect(unavailablePage.items?.[0]?.textState).toBe('unavailable');
+    expect(JSON.stringify(unavailablePage.items?.[0]?.nextTextCall)).toBe(
+      '{"toolName":"riksdag_search_speeches","args":{"mode":"get","speechId":"HC091-1"}}',
+    );
   });
 });
 
@@ -1728,5 +1886,95 @@ describe('distinct speeches under one speechId', () => {
       guidance:
         'Retry riksdag_search_speeches in search mode and copy speechId from a returned item.',
     });
+  });
+  it('matches sourceSpeechId case-insensitively in get mode and preserves source spelling in output and paginated nextTextCall', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    const network = sharedSession({ bodies: { [highest]: `<p>${body}</p>` } });
+    const mixed = highest
+      .split('')
+      .map((ch, index) => (index % 2 === 0 ? ch.toLowerCase() : ch.toUpperCase()))
+      .join('');
+    const canonical = success(
+      await runToolContract(riksdagSearchSpeeches, { ...getArgs(highest), textLength: 5000 }),
+    );
+    for (const spelling of [highest.toLowerCase(), mixed, `  ${highest.toLowerCase()}  `]) {
+      const result = await runToolContract(riksdagSearchSpeeches, {
+        ...getArgs(spelling),
+        textLength: 5000,
+      });
+      const page = success(result);
+      expect(page).toEqual(canonical);
+      expect(page.item?.sourceSpeechId).toBe(highest);
+      expect(page.item?.nextTextCall?.args).toEqual({
+        mode: 'get',
+        speechId: 'HC091-2',
+        sourceSpeechId: highest,
+        textOffset: 5000,
+        revision: canonical.revision,
+        textLength: 5000,
+      });
+      expect(z.object(successEnrichment).parse(result.structuredContent).effectiveQuery).toBe(
+        `{"mode":"get","sourceSpeechId":"${spelling.trim()}","speechId":"HC091-2","textLength":5000,"textOffset":0}`,
+      );
+    }
+    const tail = await followed(canonical.item?.nextTextCall);
+    expect(canonical.item!.text! + tail.item!.text).toBe(body);
+    expect(tail.item?.sourceSpeechId).toBe(highest);
+    expect(detailRequests(network, 'HC091-2')).toBe(1);
+    const unknown = success(
+      await runToolContract(riksdagSearchSpeeches, getArgs('00000000-0000-0000-0000-000000000000')),
+    );
+    expect(unknown).toEqual({
+      mode: 'get',
+      found: false,
+      speechId: 'HC091-2',
+      guidance: `No record of this speechId carries that sourceSpeechId; retry get mode with sourceSpeechId ${lowest} or ${highest}.`,
+    });
+  });
+  it('hydrates a shared-ID row when its list sourceSpeechId differs in case from the detail record', async () => {
+    const body = 'Å😀x'.repeat(3000);
+    const detailRows = sharedRows(2);
+    const listRows = detailRows.map((row) => ({
+      ...row,
+      anforande_id: row.anforande_id.toLowerCase(),
+    }));
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (url) =>
+        String(url).includes('anforandelista')
+          ? Response.json({ anforandelista: { '@antal': '2', anforande: listRows } })
+          : sharedDetail(detailRows, [`<p>${body}</p>`, '<p>Body Other Speaker</p>']),
+      );
+    initRiksdagService({ fetch: network });
+    const page = success(
+      await runToolContract(riksdagSearchSpeeches, {
+        session: '2024/25',
+        limit: 2,
+        textCount: 2,
+      }),
+    );
+    const [own, sibling] = page.items!;
+    expect(own).toMatchObject({
+      sourceSpeechId: lowest.toLowerCase(),
+      textState: 'included',
+      textHasMore: true,
+      nextTextCall: {
+        args: {
+          mode: 'get',
+          speechId: 'HC091-2',
+          sourceSpeechId: lowest,
+          textOffset: 8000,
+          revision: own?.textRevision,
+        },
+      },
+    });
+    expect(sibling).toMatchObject({
+      sourceSpeechId: highest.toLowerCase(),
+      textState: 'included',
+      text: 'Body Other Speaker',
+    });
+    const tail = await followed(own?.nextTextCall);
+    expect(own!.text! + tail.item!.text).toBe(body);
+    expect(detailRequests(network, 'HC091-2')).toBe(1);
   });
 });
