@@ -188,6 +188,75 @@ const outputSchema = z.object({
     ),
 });
 
+/** Check supplied fields before applying defaults. Each repair must work alongside the others. */
+function voteModeProblems(input: z.infer<typeof inputSchema>) {
+  const problems: { message: string; hint: string }[] = [];
+  const supplied = (...keys: (keyof typeof input)[]) =>
+    keys.filter((key) => input[key] !== undefined).join(', ');
+
+  if (input.mode === 'member') {
+    if (!input.memberId)
+      problems.push({
+        message: 'Member mode requires memberId.',
+        hint: 'Supply memberId from riksdag_search_members.',
+      });
+    if (input.point !== undefined && !input.report)
+      problems.push({
+        message: 'In member mode, point requires report.',
+        hint: 'Supply report or omit point.',
+      });
+    const forbidden = supplied(
+      'documentId',
+      'pointOffset',
+      'pointLimit',
+      'ballots',
+      'ballotRevision',
+    );
+    if (forbidden)
+      problems.push({
+        message: `Member mode does not accept ${forbidden}.`,
+        hint: `Omit ${forbidden}.`,
+      });
+    return problems;
+  }
+
+  if (!input.report && !input.documentId)
+    problems.push({
+      message: 'Report mode requires report or documentId.',
+      hint: 'Supply report or documentId.',
+    });
+  const forbidden = supplied('memberId', 'party');
+  if (forbidden)
+    problems.push({
+      message: `Report mode does not accept ${forbidden}.`,
+      hint: `Omit ${forbidden}.`,
+    });
+  const needsPoint = input.point === undefined;
+  const rows = supplied('offset', 'limit', 'ballotRevision');
+  const points = supplied('pointOffset', 'pointLimit');
+  if (!input.ballots && rows)
+    problems.push({
+      message: `Report mode requires ballots: true${needsPoint ? ' and a point' : ''} to use ${rows}.`,
+      hint:
+        points && needsPoint
+          ? `Omit ${rows} to keep point pagination.`
+          : `Omit ${rows} or set ballots: true${needsPoint ? ' and supply point' : ''}.`,
+    });
+  if (input.ballots && needsPoint) {
+    const hint = rows ? 'Supply point.' : 'Supply point or omit ballots.';
+    problems.push({
+      message: 'Report mode requires a point for ballots: true.',
+      hint: points ? `Omit ballots${rows ? `, ${rows}` : ''} to keep point pagination.` : hint,
+    });
+  }
+  if (!needsPoint && points)
+    problems.push({
+      message: `An explicit point cannot be combined with ${points}.`,
+      hint: `Omit ${points}.`,
+    });
+  return problems;
+}
+
 /** Read main votes without mistaking missing publication for acclamation. */
 export const riksdagGetVotes = tool('riksdag_get_votes', {
   title: 'Read parliamentary main votes',
@@ -273,37 +342,11 @@ export const riksdagGetVotes = tool('riksdag_get_votes', {
   async handler(input, ctx) {
     using budget = createToolBudget(ctx.signal);
     const session = normalizeSession(input.session);
-    if (input.mode === 'report') {
-      if (
-        input.memberId !== undefined ||
-        input.party !== undefined ||
-        (!input.ballots &&
-          (input.offset !== undefined ||
-            input.limit !== undefined ||
-            input.ballotRevision !== undefined)) ||
-        (input.ballots && input.point === undefined) ||
-        (!input.report && !input.documentId) ||
-        (input.point !== undefined &&
-          (input.pointOffset !== undefined || input.pointLimit !== undefined))
-      )
-        throw ctx.fail(
-          'invalid_filter',
-          'Report mode requires report or documentId and rejects member fields. Ballots require an explicit point; row pagination and ballotRevision require ballots. A single point cannot use point pagination.',
-        );
-    } else if (
-      !input.memberId ||
-      input.documentId !== undefined ||
-      (input.point !== undefined && input.report === undefined) ||
-      input.pointOffset !== undefined ||
-      input.pointLimit !== undefined ||
-      input.ballots !== undefined ||
-      input.ballotRevision !== undefined
-    ) {
-      throw ctx.fail(
-        'invalid_filter',
-        'Member mode requires memberId, accepts point only with report, and rejects documentId, point pagination and ballot fields.',
-      );
-    }
+    const problems = voteModeProblems(input);
+    if (problems.length)
+      throw ctx.fail('invalid_filter', problems.map(({ message }) => message).join(' '), {
+        recovery: { hint: problems.map(({ hint }) => hint).join(' ') },
+      });
     const service = getRiksdagService();
     const enrichment: SuccessEnrichment = {
       effectiveQuery: '',

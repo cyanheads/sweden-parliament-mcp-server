@@ -146,19 +146,25 @@ describe('report ballots', () => {
     ]);
   });
   it.each([
-    { mode: 'member', memberId: '0001', ballots: true },
-    { mode: 'report', documentId: 'HC01KU1', ballots: true },
-    { mode: 'report', documentId: 'HC01KU1', point: 1, ballots: false, offset: 0 },
-    { mode: 'report', documentId: 'HC01KU1', point: 1, ballotRevision: 'old' },
-  ] as const)('rejects invalid ballot selections before acquisition %j', async (input) => {
+    [{ mode: 'member', memberId: '0001', ballots: true }, 'Omit ballots.'],
+    [{ mode: 'report', documentId: 'HC01KU1', ballots: true }, 'Supply point or omit ballots.'],
+    [
+      { mode: 'report', documentId: 'HC01KU1', point: 1, ballots: false, offset: 0 },
+      'Omit offset or set ballots: true.',
+    ],
+    [
+      { mode: 'report', documentId: 'HC01KU1', point: 1, ballotRevision: 'old' },
+      'Omit ballotRevision or set ballots: true.',
+    ],
+  ] as const)('rejects invalid ballot selections before acquisition %j', async (input, hint) => {
     const network = vi.fn<typeof fetch>();
     initRiksdagService({ fetch: network });
     const result = await runToolContract(riksdagGetVotes, { ...input, session: '2024/25' });
     expect(result).toMatchObject({
       isError: true,
-      structuredContent: { error: { data: { reason: 'invalid_filter' } } },
+      structuredContent: { error: { data: { reason: 'invalid_filter', recovery: { hint } } } },
     });
-    expect(JSON.stringify(result.content)).toContain('riksdag_list_reference');
+    expect(JSON.stringify(result.content)).toContain(hint);
     expect(network).not.toHaveBeenCalled();
   });
   it.each([undefined, false, true])(

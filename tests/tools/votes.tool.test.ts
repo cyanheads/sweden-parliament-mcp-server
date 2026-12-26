@@ -7,26 +7,159 @@ import { getRiksdagService, initRiksdagService } from '@/services/riksdag/riksda
 import { lowercaseEraVoteRow } from '../services/riksdag/vote-fixtures.js';
 
 describe('vote mode contracts', () => {
+  it('treats blank mode fields as omitted before paging member rows', async () => {
+    const network = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ voteringlista: { '@antal': '0' } }));
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract(riksdagGetVotes, {
+        mode: 'member',
+        session: '2024/25',
+        memberId: ' 0001 ',
+        documentId: ' ',
+        ballotRevision: ' ',
+        offset: 0,
+        limit: 20,
+      });
+      expect(result.structuredContent).toMatchObject({
+        found: true,
+        memberId: '0001',
+        offset: 0,
+        limit: 20,
+        votes: [],
+        hasMore: false,
+      });
+      expect(network).toHaveBeenCalledTimes(1);
+    } finally {
+      getRiksdagService().dispose();
+    }
+  });
+  const report = { mode: 'report', report: 'KU1' } as const;
+  const member = { mode: 'member', memberId: '0001' } as const;
   it.each([
-    { mode: 'report' as const },
-    { mode: 'report' as const, report: 'KU1', memberId: '0001' },
-    { mode: 'report' as const, report: 'KU1', party: 'S' },
-    { mode: 'report' as const, report: 'KU1', offset: 0 },
-    { mode: 'report' as const, report: 'KU1', limit: 20 },
-    { mode: 'report' as const, report: 'KU1', point: 1, pointOffset: 0 },
-    { mode: 'report' as const, report: 'KU1', point: 1, pointLimit: 5 },
-    { mode: 'member' as const },
-    { mode: 'member' as const, memberId: '0001', documentId: 'HC01KU1' },
-    { mode: 'member' as const, memberId: '0001', report: 'KU1', documentId: 'HC01KU1' },
-    { mode: 'member' as const, memberId: '0001', point: 1 },
-    { mode: 'member' as const, memberId: '0001', report: 'KU1', pointOffset: 0 },
+    [{ mode: 'report' }, 'report or documentId', 'Supply report or documentId'],
+    [{ ...report, memberId: '0001' }, 'memberId', 'Omit memberId'],
+    [{ ...report, party: 'S' }, 'party', 'Omit party'],
+    [{ ...report, offset: 0 }, 'offset', 'Omit offset'],
+    [{ ...report, limit: 20 }, 'limit', 'Omit limit'],
+    [{ ...report, point: 1, pointOffset: 0 }, 'pointOffset', 'Omit pointOffset'],
+    [{ ...report, point: 1, pointLimit: 5 }, 'pointLimit', 'Omit pointLimit'],
+    [{ mode: 'member' }, 'memberId', 'Supply memberId'],
+    [{ ...member, documentId: 'HC01KU1' }, 'documentId', 'Omit documentId'],
+    [{ ...member, report: 'KU1', documentId: 'HC01KU1' }, 'documentId', 'Omit documentId'],
+    [{ ...member, point: 1 }, 'point requires report', 'Supply report or omit point'],
+    [{ ...member, report: 'KU1', pointOffset: 0 }, 'pointOffset', 'Omit pointOffset'],
+    [{ ...member, pointOffset: 0 }, 'pointOffset', 'Omit pointOffset'],
+    [{ ...member, pointLimit: 5 }, 'pointLimit', 'Omit pointLimit'],
+    [{ ...member, ballots: false }, 'ballots', 'Omit ballots'],
+    [{ ...member, ballotRevision: 'old' }, 'ballotRevision', 'Omit ballotRevision'],
+  ] as const)(
+    'identifies the conflict and repair before fetching %j',
+    async (args, problem, fix) => {
+      const network = vi.fn<typeof fetch>();
+      initRiksdagService({ fetch: network });
+      try {
+        const result = await runToolContract(riksdagGetVotes, { ...args, session: '2024/25' });
+        expect(result).toMatchObject({
+          isError: true,
+          structuredContent: {
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              message: expect.stringContaining(problem),
+              data: { reason: 'invalid_filter', recovery: { hint: expect.stringContaining(fix) } },
+            },
+          },
+        });
+        const text = JSON.stringify(result.content);
+        expect(text).toContain(problem);
+        expect(text).toContain(fix);
+        expect(text).not.toContain('riksdag_list_reference');
+        expect(network).not.toHaveBeenCalled();
+      } finally {
+        getRiksdagService().dispose();
+      }
+    },
+  );
+  it.each([
+    [
+      { mode: 'report', report: 'FiU1', limit: 3 },
+      'Report mode requires ballots: true and a point to use limit.',
+      'Omit limit or set ballots: true and supply point.',
+    ],
+    [
+      { ...report, pointLimit: 5, offset: 0 },
+      'Report mode requires ballots: true and a point to use offset.',
+      'Omit offset to keep point pagination.',
+    ],
+    [
+      { ...report, ballots: true, pointOffset: 0, limit: 3 },
+      'Report mode requires a point for ballots: true.',
+      'Omit ballots, limit to keep point pagination.',
+    ],
+    [
+      { ...report, ballots: true, pointLimit: 5 },
+      'Report mode requires a point for ballots: true.',
+      'Omit ballots to keep point pagination.',
+    ],
+    [
+      { ...report, ballots: true, offset: 0 },
+      'Report mode requires a point for ballots: true.',
+      'Supply point.',
+    ],
+    [
+      {
+        ...report,
+        report: ' ',
+        party: 'S',
+        memberId: '0001',
+        point: 1,
+        limit: 3,
+        offset: 0,
+        ballotRevision: 'old',
+        pointOffset: 0,
+        pointLimit: 5,
+      },
+      'Report mode requires report or documentId. Report mode does not accept memberId, party. Report mode requires ballots: true to use offset, limit, ballotRevision. An explicit point cannot be combined with pointOffset, pointLimit.',
+      'Supply report or documentId. Omit memberId, party. Omit offset, limit, ballotRevision or set ballots: true. Omit pointOffset, pointLimit.',
+    ],
+    [
+      {
+        mode: 'member',
+        memberId: ' ',
+        report: '',
+        point: 1,
+        ballots: false,
+        documentId: 'HC01KU1',
+      },
+      'Member mode requires memberId. In member mode, point requires report. Member mode does not accept documentId, ballots.',
+      'Supply memberId from riksdag_search_members. Supply report or omit point. Omit documentId, ballots.',
+    ],
+  ] as const)('reports only the failed rules for %j', async (args, message, hint) => {
+    const network = vi.fn<typeof fetch>();
+    initRiksdagService({ fetch: network });
+    try {
+      const result = await runToolContract(riksdagGetVotes, { session: '2023/24', ...args });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { message, data: { reason: 'invalid_filter', recovery: { hint } } },
+        },
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(message);
+      expect(text).toContain(hint);
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      getRiksdagService().dispose();
+    }
+  });
+  it.each([
     { mode: 'member' as const, memberId: '0001', report: '2025/26:KU1' },
-    { mode: 'member' as const, memberId: '0001', pointOffset: 0 },
-    { mode: 'member' as const, memberId: '0001', pointLimit: 5 },
     { mode: 'report' as const, report: '2025/26:KU1' },
     // A decomposed ü matches the raw pattern; NFC then yields a non-Swedish letter.
     { mode: 'report' as const, documentId: 'HC01FüU1' },
-  ])('rejects conflicting or missing mode inputs %j', async (args) => {
+  ])('retains reference guidance for invalid identifiers %j', async (args) => {
     const network = vi.fn<typeof fetch>();
     initRiksdagService({ fetch: network });
     try {
