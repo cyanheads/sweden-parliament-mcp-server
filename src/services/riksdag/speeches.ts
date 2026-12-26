@@ -336,6 +336,7 @@ export interface SpeechFilters {
  * cut to exactly this many with `@antal` equal to it.
  */
 const SPEECH_LIST_ROW_CAP = 20_000;
+const speechIdOrder = new Intl.Collator('en', { numeric: true });
 
 /**
  * Validates the raw rows (count and saturation included), then collapses speeches the source lists
@@ -372,10 +373,7 @@ function validateList(data: z.output<typeof listSchema>, filters: SpeechFilters)
     if (distinct.speeches.length > 1) sharedSpeechIds.add(speechId);
     for (const { record } of distinct.speeches) records.push(record);
   }
-  records.sort(
-    (a, b) =>
-      a.speechId.localeCompare(b.speechId, 'en', { numeric: true }) || bySourceSpeechId(a, b),
-  );
+  records.sort((a, b) => speechIdOrder.compare(a.speechId, b.speechId) || bySourceSpeechId(a, b));
   return {
     records,
     collapsedCount: rows.length - records.length - unlinkedCount,

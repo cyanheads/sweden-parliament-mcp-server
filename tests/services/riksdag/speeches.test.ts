@@ -293,13 +293,29 @@ describe('speech endpoint contracts', () => {
       service.dispose();
     }
   });
+  it('sorts speech numbers numerically and keeps the revision stable across source order', async () => {
+    const rows = [10, 2, 100, 1].map((number) => speechRow(number));
+    const ordered = await loadList('4', rows);
+    expect(ordered.records.map((row) => row.speechId)).toEqual([
+      'HC091-1',
+      'HC091-2',
+      'HC091-10',
+      'HC091-100',
+    ]);
+    expect((await loadList('4', rows.toReversed())).revision).toBe(ordered.revision);
+  });
   it('accepts a complete 19999-row list, one row below the cap', async () => {
-    await expect(
-      loadList(
-        '19999',
-        Array.from({ length: 19999 }, (_, index) => speechRow(index + 1)),
-      ),
-    ).resolves.toMatchObject({ records: { length: 19999 }, collapsedCount: 0 });
+    // Count distinct retrieval IDs at the boundary, including rows without optional metadata.
+    const rows = Array.from({ length: 19999 }, (_, index) =>
+      index === 0 || index === 19998
+        ? speechRow(index + 1)
+        : { dok_id: 'HC091', anforande_nummer: String(index + 1) },
+    );
+    const result = await loadList('19999', rows);
+    expect(result).toMatchObject({ records: { length: 19999 }, collapsedCount: 0 });
+    expect(result.records[0]).toMatchObject({ speechId: 'HC091-1', memberId: '0001' });
+    expect(result.records[1]).toMatchObject({ speechId: 'HC091-2' });
+    expect(result.records.at(-1)).toMatchObject({ speechId: 'HC091-19999', memberId: '0001' });
   });
   it('collapses rows identical except unread fields to the lowest source UUID in either row order', async () => {
     const [inOrder, reversed] = await Promise.all(
