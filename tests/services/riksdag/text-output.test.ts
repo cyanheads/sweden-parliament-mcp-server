@@ -124,13 +124,21 @@ function placements(html: string): string[] {
   ];
 }
 
+/** Keep each synchronous comparison batch small even for deeply nested, unclosed markup. */
+function checkDocuments(name: string, documents: string[]) {
+  const batchSize = 32;
+  for (let start = 0; start < documents.length; start += batchSize) {
+    const batch = documents.slice(start, start + batchSize);
+    it(`matches the whole-document converter on ${name} (${start + 1}–${start + batch.length})`, () => {
+      expect(batch.filter((html) => htmlToMarkdown(html) !== reference.translate(html))).toEqual(
+        [],
+      );
+    });
+  }
+}
+
 describe('whole-document identity', () => {
-  it.each(BOUNDARY_SHAPES)('matches the whole-document converter on %s', (_, html) => {
-    const mismatches = placements(html).filter(
-      (placed) => htmlToMarkdown(placed) !== reference.translate(placed),
-    );
-    expect(mismatches).toEqual([]);
-  });
+  for (const [name, html] of BOUNDARY_SHAPES) checkDocuments(name, placements(html));
 
   it('matches the converter on every short whitespace run before a literal {Infinity}', () => {
     const alphabet = ['\n', '\r', ' ', '\t', ' ', 'x'];
@@ -147,7 +155,7 @@ describe('whole-document identity', () => {
     expect(mismatches).toEqual([]);
   });
 
-  it('matches the converter on generated markup mixing blocks, inline runs and unclosed tags', () => {
+  describe('generated markup mixing blocks, inline runs and unclosed tags', () => {
     let state = 0x9e3779b9;
     const random = (limit: number) => {
       state = (state + 0x6d2b79f5) | 0;
@@ -198,8 +206,7 @@ describe('whole-document identity', () => {
       '<br>',
       '<hr>',
     ];
-    const failures: string[] = [];
-    for (let doc = 0; doc < 300; doc++) {
+    const documents = Array.from({ length: 300 }, () => {
       let html = '';
       for (let token = 0, count = 5 + random(600); token < count; token++) {
         const tag = tags[random(tags.length)]!;
@@ -208,9 +215,9 @@ describe('whole-document identity', () => {
         else if (roll < 5) html += `</${tag.split(' ')[0]}>`;
         else html += texts[random(texts.length)];
       }
-      if (htmlToMarkdown(html) !== reference.translate(html)) failures.push(html);
-    }
-    expect(failures).toEqual([]);
+      return html;
+    });
+    checkDocuments('generated markup', documents);
   });
 });
 
