@@ -16,6 +16,7 @@
 /changelog/
 /framework-skills/
 /.cache/
+/.tsbuildinfo*
 /node_modules/.vitest-cache/
 /.vitest/
 /coverage/

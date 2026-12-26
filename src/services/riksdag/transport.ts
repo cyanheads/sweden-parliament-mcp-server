@@ -74,8 +74,7 @@ export interface JsonLoadSpec<S extends z.ZodType> {
 
 /** Fetch outcomes retain source-fetch time even when the payload is absent. */
 export type JsonLoadResult<T> =
-  | { found: true; data: T; retrievedAt: string }
-  | { found: false; retrievedAt: string };
+  { found: true; data: T; retrievedAt: string } | { found: false; retrievedAt: string };
 
 type TransportResult<T> =
   | { found: true; data: T; retrievedAt: string; wireJson: string }

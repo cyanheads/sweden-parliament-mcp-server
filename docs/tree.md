@@ -1,6 +1,6 @@
 # sweden-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 17:13:50
+Generated on: 2026-12-26 14:24:56
 
 ```text
 sweden-parliament-mcp-server/
@@ -244,6 +244,7 @@ sweden-parliament-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
