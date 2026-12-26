@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.5](changelog/0.2.x/0.2.5.md) — 2026-12-26
+
+Vote mode errors identify the conflicting fields, and vote and speech mode errors tell callers how to correct them.
+
 ## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-13
 
 Admit pre-1912 SFS IDs, surface SFS repeal status, fix speech sourceSpeechId matching and narrowed follow-ups, reject additional familyNamePrefix wildcards and stripped characters, and update vote join guidance.
