@@ -1,6 +1,6 @@
 /** @fileoverview Complete-session speech discovery and canonical text retrieval. @module mcp-server/tools/definitions/search-speeches.tool */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   formatString,
   matchesAllTokens,
@@ -231,15 +231,6 @@ async function detailPage(
   });
 }
 
-function invalidMode(mode: string, missing: string[], conflicting: string[]): never {
-  throw validationError(
-    `Invalid speech ${mode} mode. Missing required fields: ${missing.join(', ') || 'none'}. Conflicting supplied fields: ${conflicting.join(', ') || 'none'}.`,
-    {
-      reason: 'invalid_filter',
-    },
-  );
-}
-
 function transient(error: unknown): error is McpError {
   return (
     error instanceof McpError &&
@@ -441,13 +432,23 @@ export const riksdagSearchSpeeches = tool('riksdag_search_speeches', {
       'textCount',
     ] as const;
     const required = mode === 'get' ? 'speechId' : 'session';
-    const missing = optionalString(input[required]) ? [] : [required];
+    const missing = !optionalString(input[required]);
     const forbidden =
       mode === 'get' ? searchKeys : (['speechId', 'textOffset', 'textLength'] as const);
     const sourceSpeechId = optionalString(input.sourceSpeechId);
     const conflicting: string[] = forbidden.filter((key) => input[key] !== undefined);
     if (mode === 'search' && sourceSpeechId !== undefined) conflicting.push('sourceSpeechId');
-    if (missing.length || conflicting.length) invalidMode(mode, missing, conflicting);
+    if (missing || conflicting.length) {
+      const fields = conflicting.join(', ');
+      const repairs = [];
+      if (missing) repairs.push(`Supply ${required}.`);
+      if (fields) repairs.push(`Omit ${fields}.`);
+      throw ctx.fail(
+        'invalid_filter',
+        `Invalid speech ${mode} mode. Missing required fields: ${missing ? required : 'none'}. Conflicting supplied fields: ${fields || 'none'}.`,
+        { recovery: { hint: repairs.join(' ') } },
+      );
+    }
     const service = getRiksdagService();
     if (mode === 'get') {
       const speechId = normalizeSpeechId(input.speechId ?? '');

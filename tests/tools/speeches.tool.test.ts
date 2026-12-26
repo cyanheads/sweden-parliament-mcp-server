@@ -70,23 +70,36 @@ describe('speech schema emission', () => {
 describe('speech input contract', () => {
   afterEach(() => getRiksdagService().dispose());
   it.each([
-    [{}, ['session']],
+    [{}, ['session'], 'Supply session.'],
     [
       { mode: 'get', session: '2024/25', limit: 5, textCount: 1 },
       ['speechId', 'session', 'limit', 'textCount'],
+      'Supply speechId. Omit session, limit, textCount.',
     ],
     [
       { session: '2024/25', speechId: 'HC091-1', textOffset: 0, textLength: 1 },
       ['speechId', 'textOffset', 'textLength'],
+      'Omit speechId, textOffset, textLength.',
     ],
-    [{ session: '2024/25', sourceSpeechId: 'synthetic-uuid-1' }, ['sourceSpeechId']],
-  ] as const)('names missing and conflicting mode fields for %j', async (input, fields) => {
+    [
+      { session: '2024/25', sourceSpeechId: 'synthetic-uuid-1' },
+      ['sourceSpeechId'],
+      'Omit sourceSpeechId.',
+    ],
+  ] as const)('names missing and conflicting mode fields for %j', async (input, fields, hint) => {
     const network = vi.fn<typeof fetch>();
     initRiksdagService({ fetch: network });
     const result = await runToolContract(riksdagSearchSpeeches, input);
     expect(result.isError).toBe(true);
-    const rendered = JSON.stringify(result);
-    for (const field of fields) expect(rendered).toContain(field);
+    expect(result.structuredContent).toMatchObject({ error: { data: { recovery: { hint } } } });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain(hint);
+    for (const field of fields) {
+      expect(result.structuredContent).toMatchObject({
+        error: { message: expect.stringContaining(field) },
+      });
+      expect(text).toContain(field);
+    }
     expect(network).not.toHaveBeenCalled();
   });
   it('names relatedDocumentId as a conflicting get-mode field', async () => {
@@ -119,8 +132,8 @@ describe('speech input contract', () => {
     { mode: 'get', speechId: 'HC091-1', relatedDocumentId: 'HC10698' },
     { mode: 'get', speechId: 'HC091-1', relatedDocumentId: '' },
     { mode: 'get', speechId: 'HC091-1', memberId: ' ' },
-    { session: '2024/26' },
-    { session: '2024/25', relatedDocumentId: 'HC01FüU1' },
+    { session: '2024/26', reference: true },
+    { session: '2024/25', relatedDocumentId: 'HC01FüU1', reference: true },
     { session: '2024/25', speechId: 'HC091-1' },
     { session: '2024/25', speechId: '' },
     { session: '2024/25', textOffset: 0 },
@@ -132,10 +145,11 @@ describe('speech input contract', () => {
     { mode: 'get', speechId: 'HC091-1', session: '2024/25' },
     { mode: 'get', speechId: 'HC091-1', limit: 5 },
     { mode: 'get', speechId: 'HC091-1', textCount: 1 },
-    { session: '2024/25', headingContains: '!?...' },
+    { session: '2024/25', headingContains: '!?...', reference: true },
   ] as const)(
     'rejects conflicting or unresolvable arguments %j before defaults/network',
-    async (input) => {
+    async (args) => {
+      const { reference, ...input } = { reference: false, ...args };
       const network = vi.fn<typeof fetch>();
       initRiksdagService({ fetch: network });
       const result = await runToolContract(riksdagSearchSpeeches, input);
@@ -145,14 +159,12 @@ describe('speech input contract', () => {
           error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_filter' } },
         },
       });
-      expect(result.content).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: 'text',
-            text: expect.stringContaining('riksdag_list_reference'),
-          }),
-        ]),
-      );
+      const text = JSON.stringify(result.content);
+      if (reference) expect(text).toContain('riksdag_list_reference');
+      else {
+        expect(text).toMatch(/Recovery: (Supply|Omit) /);
+        expect(text).not.toContain('riksdag_list_reference');
+      }
       expect(network).not.toHaveBeenCalled();
     },
   );
